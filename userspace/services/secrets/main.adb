@@ -57,6 +57,7 @@ with Ada.Unchecked_Deallocation;
 with CuBit.Signed_Admission;
 with CuBit.Signed_Admission.Certificates;
 with CuBit.Signed_Admission.Envelopes;
+with CuBit.Signed_Admission.Scopes;
 with CuBit.Signed_Admission.Trust_Lists;
 with CuBit_Gatekeeper_Policy;
 with CuBit.Signing_Keys;
@@ -877,9 +878,44 @@ procedure Main is
       end if;
       Store := new SATL.Trust_Store;
       Blob := new Trust_Blob;
-      --  Preserve any previously enrolled scoped publisher anchors.
+      --  Preserve only valid, properly scoped, Applications_Only previously
+      --  enrolled anchors (never perpetuate wildcard or reserved-OS entries).
       declare
-         Prev_Buf : Byte_Seq (0 .. 8_191) := [others => 0];
+         package GK renames CuBit_Gatekeeper_Policy;
+         Prev_Buf   : Byte_Seq (0 .. 8_191) := [others => 0];
+         Prev_Store : Store_Access := new SATL.Trust_Store;
+
+         function Make_Id (S : String) return SA.Identity_Text is
+            R : SA.Identity_Text := (Length => S'Length, Data => [others => ' ']);
+         begin
+            R.Data (1 .. S'Length) := S;
+            return R;
+         end Make_Id;
+
+         function Safe_Prefix (Pfx : SA.Identity_Text) return Boolean is
+            Pfx_Str : constant String :=
+              (if Pfx.Length > 0 then Pfx.Data (1 .. Pfx.Length) else "");
+            URL_Buf : String (1 .. GK.Max_URL_Length) := [others => ' '];
+            URL_Len : Natural := 0;
+            URL_OK  : Boolean := False;
+         begin
+            if Pfx.Length = 0 or else GK.Is_Reserved_OS_Namespace (Pfx_Str) then
+               return False;
+            end if;
+            if SA.Scopes.Covers (Pfx, Make_Id ("com.cubit"))
+              or else SA.Scopes.Covers (Pfx, Make_Id ("com.cubit-os"))
+              or else SA.Scopes.Covers (Pfx, Make_Id ("org.cubit-os"))
+              or else SA.Scopes.Covers (Pfx, Make_Id ("local"))
+              or else SA.Scopes.Covers (Pfx, Make_Id ("localhost"))
+            then
+               return False;
+            end if;
+            if Pfx_Str = "local-builder" then
+               return True;
+            end if;
+            GK.Derive_Publisher_URL (Pfx_Str, URL_Buf, URL_Len, URL_OK);
+            return URL_OK;
+         end Safe_Prefix;
       begin
          Read_Vault_File ("@system/trust/local-builders", Prev_Buf, Prev_Len, Prev_Found, Prev_OK);
          if Prev_Found and then Prev_OK and then Prev_Len > 0 and then Prev_Len <= 8_192 then
@@ -889,12 +925,43 @@ procedure Main is
                for I in 0 .. Prev_Len - 1 loop
                   Prev_SA (SA.File_Index (I)) := Prev_Buf (I);
                end loop;
-               SATL.Decode (Prev_SA, Store.all, Dec_Status);
-               if Dec_Status /= SATL.Decoded then
-                  Store.all := (others => <>);
+               SATL.Decode (Prev_SA, Prev_Store.all, Dec_Status);
+               if Dec_Status = SATL.Decoded then
+                  for I in 1 .. Prev_Store.Anchor_Count loop
+                     declare
+                        Item : SA.Anchor renames Prev_Store.Anchors (I);
+                        Pfx  : constant SA.Identity_Text :=
+                          (if Item.Last_Prefix >= Item.First_Prefix
+                             and then Item.First_Prefix <= Prev_Store.Prefix_Count
+                           then Prev_Store.Prefixes (Item.First_Prefix)
+                           else (Length => 0, Data => [others => ' ']));
+                        Pfx_Str : constant String :=
+                          (if Pfx.Length > 0 then Pfx.Data (1 .. Pfx.Length) else "");
+                        Keep_Kind : constant SA.Builder_Kind :=
+                          (if SA."=" (Item.Kind, SA.Test) then SA.Test
+                           elsif Pfx_Str = "local-builder" then SA.Device_Local
+                           else SA.Organisation);
+                        Kept : Boolean := False;
+                     begin
+                        if Item.Length'Valid
+                          and then Safe_Prefix (Pfx)
+                          and then SA.Certificates.Profile_Holds
+                            (Item.DER (0 .. Item.Length - 1), SA.Certificates.Anchor_Role)
+                        then
+                           SATL.Add_Anchor
+                             (Store   => Store.all,
+                              Kind    => Keep_Kind,
+                              Ceiling => SA.Applications_Only,
+                              DER     => Item.DER (0 .. Item.Length - 1),
+                              Prefix  => Pfx,
+                              Added   => Kept);
+                        end if;
+                     end;
+                  end loop;
                end if;
             end;
          end if;
+         Free_Store (Prev_Store);
       end;
       SATL.Add_Anchor
         (Store   => Store.all,
@@ -1013,6 +1080,7 @@ procedure Main is
             procedure Free_Store is new Ada.Unchecked_Deallocation (SATL.Trust_Store, Store_Access);
             procedure Free_Blob is new Ada.Unchecked_Deallocation (Trust_Blob, Blob_Access);
             Store      : Store_Access := new SATL.Trust_Store;
+            Prev_Store : Store_Access := new SATL.Trust_Store;
             Blob       : Blob_Access := new Trust_Blob;
             Prev_Buf   : Byte_Seq (0 .. 16_383) := [others => 0];
             Prev_Len   : N32 := 0;
@@ -1021,6 +1089,38 @@ procedure Main is
             Enc_Len    : SA.File_Index := 0;
             Pfx_Id     : SA.Identity_Text := (Length => Pfx_Str'Length, Data => [others => ' ']);
             Anchors    : Unsigned_64 := 0;
+
+            function Make_Id (S : String) return SA.Identity_Text is
+               R : SA.Identity_Text := (Length => S'Length, Data => [others => ' ']);
+            begin
+               R.Data (1 .. S'Length) := S;
+               return R;
+            end Make_Id;
+
+            function Safe_Prefix (Pfx : SA.Identity_Text) return Boolean is
+               Cur_Str : constant String :=
+                 (if Pfx.Length > 0 then Pfx.Data (1 .. Pfx.Length) else "");
+               Tmp_URL : String (1 .. GK.Max_URL_Length) := [others => ' '];
+               Tmp_Len : GK.URL_Length := 0;
+               Tmp_OK  : Boolean := False;
+            begin
+               if Pfx.Length = 0 or else GK.Is_Reserved_OS_Namespace (Cur_Str) then
+                  return False;
+               end if;
+               if SA.Scopes.Covers (Pfx, Make_Id ("com.cubit"))
+                 or else SA.Scopes.Covers (Pfx, Make_Id ("com.cubit-os"))
+                 or else SA.Scopes.Covers (Pfx, Make_Id ("org.cubit-os"))
+                 or else SA.Scopes.Covers (Pfx, Make_Id ("local"))
+                 or else SA.Scopes.Covers (Pfx, Make_Id ("localhost"))
+               then
+                  return False;
+               end if;
+               if Cur_Str = "local-builder" then
+                  return True;
+               end if;
+               GK.Derive_Publisher_URL (Cur_Str, Tmp_URL, Tmp_Len, Tmp_OK);
+               return Tmp_OK;
+            end Safe_Prefix;
          begin
             Pfx_Id.Data (1 .. Pfx_Str'Length) := Pfx_Str;
             Read_Vault_File ("@system/trust/local-builders", Prev_Buf, Prev_Len, Prev_Found, Prev_OK);
@@ -1031,12 +1131,43 @@ procedure Main is
                   for I in 0 .. Prev_Len - 1 loop
                      Prev_SA (SA.File_Index (I)) := Prev_Buf (I);
                   end loop;
-                  SATL.Decode (Prev_SA, Store.all, Dec_Status);
-                  if Dec_Status /= SATL.Decoded then
-                     Store.all := (others => <>);
+                  SATL.Decode (Prev_SA, Prev_Store.all, Dec_Status);
+                  if Dec_Status = SATL.Decoded then
+                     for I in 1 .. Prev_Store.Anchor_Count loop
+                        declare
+                           Item : SA.Anchor renames Prev_Store.Anchors (I);
+                           Pfx  : constant SA.Identity_Text :=
+                             (if Item.Last_Prefix >= Item.First_Prefix
+                                and then Item.First_Prefix <= Prev_Store.Prefix_Count
+                              then Prev_Store.Prefixes (Item.First_Prefix)
+                              else (Length => 0, Data => [others => ' ']));
+                           Cur_Str : constant String :=
+                             (if Pfx.Length > 0 then Pfx.Data (1 .. Pfx.Length) else "");
+                           Keep_Kind : constant SA.Builder_Kind :=
+                             (if SA."=" (Item.Kind, SA.Test) then SA.Test
+                              elsif Cur_Str = "local-builder" then SA.Device_Local
+                              else SA.Organisation);
+                           Kept : Boolean := False;
+                        begin
+                           if Item.Length'Valid
+                             and then Safe_Prefix (Pfx)
+                             and then SA.Certificates.Profile_Holds
+                               (Item.DER (0 .. Item.Length - 1), SA.Certificates.Anchor_Role)
+                           then
+                              SATL.Add_Anchor
+                                (Store   => Store.all,
+                                 Kind    => Keep_Kind,
+                                 Ceiling => SA.Applications_Only,
+                                 DER     => Item.DER (0 .. Item.Length - 1),
+                                 Prefix  => Pfx,
+                                 Added   => Kept);
+                           end if;
+                        end;
+                     end loop;
                   end if;
                end;
             end if;
+            Free_Store (Prev_Store);
 
             SATL.Add_Anchor
               (Store   => Store.all,

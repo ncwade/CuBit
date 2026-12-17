@@ -101,17 +101,33 @@ package body Fs_Server.Access_Control is
    end Is_Bare_Volume_Root;
 
    --  Hard TCB exclusion: non-System Trust Domains may NEVER access the
-   --  at-rest secrets vault directory ("<vol>/secrets" or descendants), even
-   --  when granted read-only volume-root browsing.
+   --  at-rest secrets vault or enrolled-trust directories ("<vol>/secrets",
+   --  "<vol>/trust", or descendants), even when granted read-only volume-root
+   --  browsing or accessed with mixed case on a case-insensitive filesystem.
    function Is_TCB_Secrets_Path (Path : String) return Boolean is
+      function Lower_Char (C : Character) return Character is
+        (if C in 'A' .. 'Z'
+         then Character'Val (Character'Pos (C) + 32)
+         else C);
+
+      function Matches_Segment_CI (Rel, Seg : String) return Boolean is
+      begin
+         if Rel'Length < Seg'Length then
+            return False;
+         end if;
+         for I in 0 .. Seg'Length - 1 loop
+            if Lower_Char (Rel (Rel'First + I)) /= Seg (Seg'First + I) then
+               return False;
+            end if;
+         end loop;
+         return Rel'Length = Seg'Length
+           or else Rel (Rel'First + Seg'Length) = '/';
+      end Matches_Segment_CI;
+
       function Starts_Secrets (Rel : String) return Boolean is
       begin
-         return Rel = "secrets"
-           or else (Rel'Length >= 8
-                    and then Rel (Rel'First .. Rel'First + 7) = "secrets/")
-           or else Rel = "trust"
-           or else (Rel'Length >= 6
-                    and then Rel (Rel'First .. Rel'First + 5) = "trust/");
+         return Matches_Segment_CI (Rel, "secrets")
+           or else Matches_Segment_CI (Rel, "trust");
       end Starts_Secrets;
    begin
       if Path'Length = 0 then

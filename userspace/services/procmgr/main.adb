@@ -44,6 +44,7 @@ with CuBit.Signed_Admission;
 with CuBit.Signed_Admission.Certificates;
 with CuBit.Signed_Admission.Decisions;
 with CuBit.Signed_Admission.Envelopes;
+with CuBit.Signed_Admission.Scopes;
 with CuBit.Signed_Admission.Trust_Lists;
 with CuBit.Service_Replacement;
 with CuBit_Gatekeeper_Policy;
@@ -10485,6 +10486,40 @@ procedure main is
       package GK renames CuBit_Gatekeeper_Policy;
       use type SATL.Decode_Status;
       Size : Unsigned_64;
+
+      function Make_Id (S : String) return SA.Identity_Text is
+         R : SA.Identity_Text := (Length => S'Length, Data => [others => ' ']);
+      begin
+         R.Data (1 .. S'Length) := S;
+         return R;
+      end Make_Id;
+
+      function Safe_Enrolled_Prefix (Pfx : SA.Identity_Text) return Boolean is
+         Pfx_Str : constant String :=
+           (if Pfx.Length > 0 then Pfx.Data (1 .. Pfx.Length) else "");
+         URL_Buf : String (1 .. GK.Max_URL_Length) := [others => ' '];
+         URL_Len : GK.URL_Length := 0;
+         URL_OK  : Boolean := False;
+      begin
+         if Pfx.Length = 0 or else GK.Is_Reserved_OS_Namespace (Pfx_Str) then
+            return False;
+         end if;
+         --  Reject any prefix broad enough to cover a reserved OS namespace
+         --  (e.g., "*" or bare TLD prefixes such as "com" or "org").
+         if SA.Scopes.Covers (Pfx, Make_Id ("com.cubit"))
+           or else SA.Scopes.Covers (Pfx, Make_Id ("com.cubit-os"))
+           or else SA.Scopes.Covers (Pfx, Make_Id ("org.cubit-os"))
+           or else SA.Scopes.Covers (Pfx, Make_Id ("local"))
+           or else SA.Scopes.Covers (Pfx, Make_Id ("localhost"))
+         then
+            return False;
+         end if;
+         if Pfx_Str = "local-builder" then
+            return True;
+         end if;
+         GK.Derive_Publisher_URL (Pfx_Str, URL_Buf, URL_Len, URL_OK);
+         return URL_OK;
+      end Safe_Enrolled_Prefix;
    begin
       if Trust_List = null then
          return;
@@ -10515,18 +10550,22 @@ procedure main is
                         else (Length => 0, Data => [others => ' ']));
                      Pfx_Str : constant String :=
                        (if Pfx.Length > 0 then Pfx.Data (1 .. Pfx.Length) else "");
+                     Keep_Kind : constant SA.Builder_Kind :=
+                       (if SA."=" (Item.Kind, SA.Test) then SA.Test
+                        elsif Pfx_Str = "local-builder" then SA.Device_Local
+                        else SA.Organisation);
                   begin
                      --  Never trust an enrolled anchor outside its local
-                     --  application scope, and never for a reserved OS
-                     --  namespace or wildcard.
-                     if Item.Length in SA.Certificate_Length
-                       and then Pfx.Length > 0
-                       and then not GK.Is_Reserved_OS_Namespace (Pfx_Str)
+                     --  application scope, never with Release/Host_Development
+                     --  kind, and never for a reserved OS namespace, wildcard,
+                     --  or broad TLD prefix.
+                     if Item.Length'Valid
+                       and then Safe_Enrolled_Prefix (Pfx)
                        and then SA.Certificates.Profile_Holds
                          (Item.DER (0 .. Item.Length - 1), SA.Certificates.Anchor_Role)
                      then
                         SATL.Add_Anchor
-                          (Trust_List.all, Item.Kind, SA.Applications_Only,
+                          (Trust_List.all, Keep_Kind, SA.Applications_Only,
                            Item.DER (0 .. Item.Length - 1), Pfx, Added);
                      end if;
                      if Added then
