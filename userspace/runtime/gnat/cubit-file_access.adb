@@ -40,7 +40,9 @@ package body CuBit.File_Access with SPARK_Mode => On is
 
    function Scope_Matches (Scope, Name : String) return Boolean is
    begin
-      if Scope'Length = 0 then
+      if not Valid_Path (Name) or else not Valid_Path (Scope) then
+         return False;
+      elsif Scope'Length = 0 then
          return True;
       elsif Name'Length < Scope'Length then
          return False;

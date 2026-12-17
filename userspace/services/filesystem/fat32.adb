@@ -1107,6 +1107,10 @@ package body Fat32 is
       Parent := 0;
       Name_First := Path'First;
       Name_Last := Path'First - 1;
+      if not V.Mounted or else not Valid_Path (Path) then
+         S := Malformed;
+         return;
+      end if;
       while Last >= Path'First and then Path (Last) = '/' loop
          Last := Last - 1;
       end loop;
