@@ -1298,6 +1298,7 @@ procedure HWKey_Main is
 
          when P.Op_Enroll_FIDO2 =>
             declare
+               Target_Dom : constant DI.Domain_Identity := DI.From_Word (Req.words (0));
                Principal  : constant DP.Principal_Id_Value := DP.Principal_Id_Value (Req.words (1));
                Flags      : constant Unsigned_64 := Req.words (2);
                PIN_Len_U  : constant Unsigned_64 := Req.words (3);
@@ -1313,7 +1314,7 @@ procedure HWKey_Main is
                Slot_Index : Natural := 0;
             begin
                if not Enroll_Allowed (Principal, Flags)
-                 or else DI.From_Word (Req.words (0)) = DI.No_Domain
+                 or else Target_Dom = DI.No_Domain
                  or else PIN_Len_U < 4 or else PIN_Len_U > P.Max_FIDO2_PIN_Len
                then
                   Reply_Err (P.Err_Bad_Request); return;
@@ -1337,8 +1338,14 @@ procedure HWKey_Main is
                   PIN_Local (1 .. Natural (PIN_Len_U)), Credential, FP_Raw, Retries, FIDO_St);
                Zeroize_String (PIN_Local);
                if FIDO_St = P.FIDO2_OK then
+                  --  Replace any existing FIDO2 binding for this Watch_Domain
+                  --  so re-enrollment takes effect rather than shadowing.
                   for I in 1 .. 8 loop
-                     if not FIDO2_Bindings (I).Used then Slot_Index := I; exit; end if;
+                     if FIDO2_Bindings (I).Used and then FIDO2_Bindings (I).Watch_Domain = Target_Dom then
+                        Slot_Index := I; exit;
+                     elsif Slot_Index = 0 and then not FIDO2_Bindings (I).Used then
+                        Slot_Index := I;
+                     end if;
                   end loop;
                   if Slot_Index = 0 then
                      FIDO_St := P.FIDO2_Denied;
@@ -1350,7 +1357,7 @@ procedure HWKey_Main is
                        (Used => True,
                         Key => (Used => True, Revoked => False, Principal => Principal,
                                 Slot => HP.Slot_9A, Require_PIN => True, Fingerprint => FP),
-                        Watch_Domain => DI.From_Word (Req.words (0)),
+                        Watch_Domain => Target_Dom,
                         Credential => Credential);
                   end if;
                end if;
