@@ -45,7 +45,6 @@ package body Process.Memory_Objects is
     use type MA.Outcome;
     use type Capability_ABI.Refusal;
     use type MO.Holder_Id;
-    use type MO.Generation;
 
     Max_Objects : constant := 32768;
     subtype Object_Id is Natural range 0 .. Max_Objects;
@@ -1963,29 +1962,42 @@ package body Process.Memory_Objects is
                     else
                         -- Concurrent Unmap/Close/Revoke raced during install.
                         -- A Rehomed record has already been detached from its
-                        -- object; clear the handle before retiring it so no
-                        -- stale mapping slot survives reuse.
-                        if wasRehomed then
-                            Spinlocks.enterCriticalSection (tableLock (caller));
-                            found := Process_Capabilities.Find_Any
-                              (proctab (caller).caps, handle);
-                            if found.OK and then found.Cap.capType = Caps.CAP_MEMORY
-                              and then MO.Mapping_Of (found.Cap) = MO.Mapping_Slot (mid)
-                              and then found.Cap.object.ref = Unsigned_64 (id)
-                            then
-                                In_Place.Unmap (proctab (caller).caps, found.Handle);
+                        -- object; clear the handle only while MR still names
+                        -- this mapping life so a racing Unmap+Map reuse cannot
+                        -- lose its handle.
+                        declare
+                            clearedHandle : Boolean := False;
+                        begin
+                            if wasRehomed then
+                                Spinlocks.enterCriticalSection (tableLock (caller));
+                                found := Process_Capabilities.Find_Any
+                                  (proctab (caller).caps, handle);
+                                if found.OK and then found.Cap.capType = Caps.CAP_MEMORY
+                                  and then MO.Mapping_Of (found.Cap) = MO.Mapping_Slot (mid)
+                                  and then found.Cap.object.ref = Unsigned_64 (id)
+                                  and then MR.Life = life
+                                  and then MR.State = Rehomed
+                                then
+                                    In_Place.Unmap (proctab (caller).caps, found.Handle);
+                                    clearedHandle := True;
+                                end if;
+                                Spinlocks.exitCriticalSection (tableLock (caller));
                             end if;
-                            Spinlocks.exitCriticalSection (tableLock (caller));
-                        end if;
-                        retireMapping (mid, life, Holder_PID (caller),
-                                       deliverClear => wasRehomed or else
-                                         (not wasMarked) or else wasDetached,
-                                       deliverMark  => (not wasRehomed) and then wasMarked,
-                                       target => (For_Reaper => False,
-                                                  Pending_Owner => List_Owner_PID (caller)),
-                                       deferred => ignoreDef);
-                        Drain (caller);
-                        answer (reply, MA.Done, baseVA);
+                            retireMapping (mid, life, Holder_PID (caller),
+                                           deliverClear => clearedHandle or else
+                                             ((not wasRehomed) and then
+                                              ((not wasMarked) or else wasDetached)),
+                                           deliverMark  => (not wasRehomed) and then wasMarked,
+                                           target => (For_Reaper => False,
+                                                      Pending_Owner => List_Owner_PID (caller)),
+                                           deferred => ignoreDef);
+                            Drain (caller);
+                            if wasRehomed then
+                                answer (reply, MA.Ended);
+                            else
+                                answer (reply, MA.Done, baseVA);
+                            end if;
+                        end;
                     end if;
                 end;
             end;
@@ -2051,6 +2063,16 @@ package body Process.Memory_Objects is
                             In_Place.Unmap (proctab (caller).caps, found.Handle);
                             life := MR.E.Life;
                             MO.Detach (MR.E.M, Closed => False);
+                            doRetire := True;
+                        elsif MR.E.Holder = holder
+                          and then MR.E.M.Holder = MO.Holder_Id (caller)
+                          and then MR.E.M.Gen = found.Cap.gen
+                          and then MR.E.Life /= 0 and then MR.E.State = Rehomed
+                        then
+                            -- Concurrent revoke rehomed this mapping before ER.E.Lock;
+                            -- still retire it so its window and P1 tables are reclaimed.
+                            In_Place.Unmap (proctab (caller).caps, found.Handle);
+                            life := MR.E.Life;
                             doRetire := True;
                         else
                             In_Place.Unmap (proctab (caller).caps, found.Handle);
@@ -2480,27 +2502,62 @@ package body Process.Memory_Objects is
             Spinlocks.exitCriticalSection (ownersLock);
         end if;
 
-        -- Detach any mapping bound to this handle.
+        -- Detach any mapping bound to this handle, validating holder, object,
+        -- capability epoch, and slot generation just like doUnmap.
         if mSlot /= MO.No_Mapping_Slot and then Natural (mSlot) <= Max_Mappings then
             declare
-                MR : constant Map_Table.Element_Ref := mapRecord (Mapping_Id (mSlot));
+                mid : constant Mapping_Id := Mapping_Id (mSlot);
+                MR : constant Map_Table.Element_Ref := mapRecord (mid);
+                objId : constant Object_Id :=
+                  (if cap.object.ref in 1 .. Max_Objects then
+                      Object_Id (cap.object.ref) else No_Object);
+                holder : constant Holder_PID := Holder_PID (pid);
+                owns : constant Boolean :=
+                  not Map_Table.Is_Absent (MR)
+                  and then objId /= No_Object
+                  and then MR.E.Holder = holder
+                  and then MR.E.M.Holder = MO.Holder_Id (pid)
+                  and then MR.E.M.Gen = cap.gen
+                  and then MR.E.Life /= 0
+                  and then MR.E.Life =
+                    Unsigned_32 (Map_Table.Generation_Of (Map_Table.Id (mid))) + 1
+                  and then (MR.E.State = Rehomed or else MR.E.Object = objId);
+                markPending : Boolean := False;
             begin
-                if not Map_Table.Is_Absent (MR) and then MR.E.Holder = Holder_PID (pid) then
-                    if MR.E.State = Mapped and then MR.E.Object /= No_Object then
-                        declare
-                            ER : constant Table.Element_Ref := recordOf (MR.E.Object);
-                        begin
-                            if not Table.Is_Absent (ER) then
-                                Spinlocks.enterCriticalSection (ER.E.Lock);
-                                if MR.E.State = Mapped then
-                                    MO.Detach (MR.E.M, Closed => True);
-                                end if;
-                                Spinlocks.exitCriticalSection (ER.E.Lock);
+                if owns and then MR.E.State = Mapped then
+                    declare
+                        ER : constant Table.Element_Ref := recordOf (objId);
+                    begin
+                        if not Table.Is_Absent (ER) then
+                            Spinlocks.enterCriticalSection (ER.E.Lock);
+                            if MR.E.Holder = holder and then MR.E.Object = objId
+                              and then MR.E.M.Holder = MO.Holder_Id (pid)
+                              and then MR.E.M.Gen = cap.gen
+                              and then MR.E.Life /= 0 and then MR.E.State = Mapped
+                            then
+                                MO.Detach (MR.E.M, Closed => True);
+                                markPending := True;
+                            elsif MR.E.Holder = holder
+                              and then MR.E.M.Holder = MO.Holder_Id (pid)
+                              and then MR.E.M.Gen = cap.gen
+                              and then MR.E.Life /= 0 and then MR.E.State = Rehomed
+                            then
+                                markPending := True;
                             end if;
-                        end;
-                    end if;
+                            Spinlocks.exitCriticalSection (ER.E.Lock);
+                        end if;
+                    end;
+                elsif owns and then MR.E.State = Rehomed then
+                    markPending := True;
+                end if;
+                if markPending then
                     Spinlocks.enterCriticalSection (ownersLock);
-                    MR.E.Detached_Pending := True;
+                    if MR.E.Holder = holder and then MR.E.M.Holder = MO.Holder_Id (pid)
+                      and then MR.E.M.Gen = cap.gen and then MR.E.Life /= 0
+                      and then MR.E.State in Mapped | Rehomed
+                    then
+                        MR.E.Detached_Pending := True;
+                    end if;
                     Spinlocks.exitCriticalSection (ownersLock);
                 end if;
             end;
