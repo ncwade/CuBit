@@ -420,12 +420,10 @@ package body Remote_TLS is
       Cfg.Versions := SPARKTLS.TLS_1_3_Only;
       Cfg.Verify_Mode := SPARKTLS.Mode_RFC5280;
       Cfg.Request_Client_Cert := True;
-      --  Allow zero-install browsers without a client cert to complete TLS 1.3
-      --  so Bridge_HTTP can serve ONLY the read-only static UI allowlist and
-      --  Consent-Card enrollment; invalid certs are still rejected during TLS
-      --  handshake, and every operational API / CBRM frame fails closed unless
-      --  Peer_Authenticated (mTLS) or an approved enrolled session holds.
-      Cfg.Require_Client_Cert := False;
+      --  Enforce mandatory TLS 1.3 mTLS client certificates on every incoming
+      --  connection so enrollment and operational APIs always verify client
+      --  certificate possession during the TLS handshake.
+      Cfg.Require_Client_Cert := True;
       Cfg.Verify_Peer := Capture_Peer_Identity'Access;
 
       Sess := SPARKTLS.Server.Configure (Cfg, Pool.all);
@@ -471,8 +469,8 @@ package body Remote_TLS is
                      Close_Connection;
                   end if;
                else
-                  --  TLS 1.3 without client cert: static Bridge UI & enrollment only.
-                  Success := True;
+                  Remote_Log.Note ("ccl-remote: mTLS rejected peer (missing client certificate)");
+                  Close_Connection;
                end if;
                return;
             when SPARKTLS.Error_Alert | SPARKTLS.Shutdown =>

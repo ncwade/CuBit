@@ -784,11 +784,21 @@ package body Bridge_Server is
       end if;
 
       if Req.Auth_Token_Len = 64 then
+         --  Enrolled bearer tokens are cryptographically bound to the mTLS
+         --  client certificate presented at enrollment time; never accept a
+         --  token without a matching verified TLS peer certificate.
+         if not Remote_TLS.Peer_Authenticated then
+            return;
+         end if;
          declare
             Tok : constant String := Req.Auth_Token (1 .. 64);
          begin
             for I in Enrolled'Range loop
-               if Enrolled (I).Used and then Constant_Time_Equal (Enrolled (I).Token, Tok) then
+               if Enrolled (I).Used
+                 and then Constant_Time_Equal (Enrolled (I).Token, Tok)
+                 and then Auth_TOTP."=" (Remote_TLS.Peer_Fingerprint, Enrolled (I).FP)
+                 and then Remote_TLS.Peer_Name = Enrolled (I).Name (1 .. Enrolled (I).NLen)
+               then
                   if BT.Is_FP_Revoked (Enrolled (I).FP_Hex) then
                      Enrolled (I).Used := False;
                      BT.Record_Activity
@@ -1062,14 +1072,14 @@ package body Bridge_Server is
                         Peer_Name_S : constant String := Remote_TLS.Peer_Name;
                      begin
                         Peer_Id_OK := FP_Valid
-                          and then FP_Bytes = Remote_TLS.Peer_Fingerprint
+                          and then Auth_TOTP."=" (FP_Bytes, Remote_TLS.Peer_Fingerprint)
                           and then Name_Len = Peer_Name_S'Length
                           and then Name_Buf (1 .. Name_Len) = Peer_Name_S;
                      end;
                   end if;
                   if not Peer_Id_OK then
                      Send_JSON_Error ("403 Forbidden",
-                                      "enroll requires an authenticated TLS client certificate matching name and fp",
+                                      "enroll requires an authenticated TLS client X.509 certificate matching name and SHA-256 fp",
                                       Req.Keep_Alive, Send_OK);
                   elsif Last_Enroll_Attempt_Ms /= 0
                     and then Now_Ms >= Last_Enroll_Attempt_Ms
