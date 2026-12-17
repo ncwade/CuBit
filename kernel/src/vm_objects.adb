@@ -800,6 +800,7 @@ package body VM_Objects with SPARK_Mode => Off is
                 VMs (V).VCPU_Count := 0;
                 VMs (V).Has_Run := False;
                 VMs (V).Busy := False;
+                VMs (V).EPT_CPUs := [others => False];
                 -- The guest's TSC starts near zero, one offset for all its
                 -- vCPUs (docs/hypervisor.md 4.8 rule 2).
                 VMs (V).TSC_Offset := (not x86.rdtsc) + 1;
@@ -1090,16 +1091,28 @@ package body VM_Objects with SPARK_Mode => Off is
         VMs (V).VCPU_Count := 0;
         Spinlocks.exitCriticalSection (Table_Lock);
         if Root /= 0 and then Use_VMX then
-            -- Drop every stale EPT translation on CPUs that ran this root
-            -- before its frames and nested tables are released.
-            Spinlocks.enterCriticalSection (EPT_Flush_Lock);
-            for CPU in CPU_Number loop
-                if Targets (CPU) then
-                    VMX_Run.Request_EPT_Flush (CPU, Root);
+            declare
+                Any_Target : Boolean := False;
+            begin
+                for CPU in CPU_Number loop
+                    if Targets (CPU) then
+                        Any_Target := True;
+                        exit;
+                    end if;
+                end loop;
+                if Any_Target then
+                    -- Drop every stale EPT translation on CPUs that ran this root
+                    -- before its frames and nested tables are released.
+                    Spinlocks.enterCriticalSection (EPT_Flush_Lock);
+                    for CPU in CPU_Number loop
+                        if Targets (CPU) then
+                            VMX_Run.Request_EPT_Flush (CPU, Root);
+                        end if;
+                    end loop;
+                    TLB_Shootdown.Invalidate_All;
+                    Spinlocks.exitCriticalSection (EPT_Flush_Lock);
                 end if;
-            end loop;
-            TLB_Shootdown.Invalidate_All;
-            Spinlocks.exitCriticalSection (EPT_Flush_Lock);
+            end;
         end if;
         if Root /= 0 then
             Free_Tree (Root, Guest_Tables.Levels);
@@ -1523,14 +1536,17 @@ package body VM_Objects with SPARK_Mode => Off is
             VCPUs (X).Spec_Ctrl.Host := Host_Spec_Ctrl (CPU);
             VCPUs (X).Spec_Ctrl.Mode := Unsigned_64 (Spec.Switch'Enum_Rep
               (Spec.Switch_Mode (Spec_Mask, Spec_By_VMRUN, VCPUs (X).Spec_Writes_Passed)));
+            if Use_VMX and then not VMs (V).EPT_CPUs (CPU) then
+                -- Record before loading guest FPU state, only once per (VM, CPU).
+                Spinlocks.enterCriticalSection (Table_Lock);
+                VMs (V).EPT_CPUs (CPU) := True;
+                Spinlocks.exitCriticalSection (Table_Lock);
+            end if;
             x86.xrstor (VCPUs (X).FPU);
             VCPUs (X).Running_CPU := CPU;
             VCPUs (X).Entries := VCPUs (X).Entries + 1;
             Entry_TSC := x86.rdtsc;
             if Use_VMX then
-                Spinlocks.enterCriticalSection (Table_Lock);
-                VMs (V).EPT_CPUs (CPU) := True;
-                Spinlocks.exitCriticalSection (Table_Lock);
                 -- The state page is a software copy on VMX (VMX_Run): one
                 -- entry, translated both ways, the VMCS cleared after it.
                 VMX_Run.Enter
@@ -1944,6 +1960,9 @@ package body VM_Objects with SPARK_Mode => Off is
             Wire : VM_Objects_Wire with Import, Address => Dest;
         begin
             Wire.W_VMs       := VMs;
+            for V in VM_Index loop
+                Wire.W_VMs (V).EPT_CPUs := [others => False];
+            end loop;
             Wire.W_VCPUs     := VCPUs;
             Wire.W_ASID_Used := ASID_Used;
             for X in VCPU_Index loop
@@ -1988,10 +2007,14 @@ package body VM_Objects with SPARK_Mode => Off is
         end if;
         Spinlocks.Initialize (Maps_Lock);
         Spinlocks.Initialize (Table_Lock);
+        Spinlocks.Initialize (EPT_Flush_Lock);
         declare
             Wire : VM_Objects_Wire with Import, Address => Src;
         begin
             VMs       := Wire.W_VMs;
+            for V in VM_Index loop
+                VMs (V).EPT_CPUs := [others => False];
+            end loop;
             VCPUs     := Wire.W_VCPUs;
             ASID_Used := Wire.W_ASID_Used;
             for X in VCPU_Index loop

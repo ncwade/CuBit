@@ -88,15 +88,41 @@ package body VMX_Run with SPARK_Mode => Off is
     Single_Context_EPT : constant Unsigned_64 := 1;
     All_Context_EPT    : constant Unsigned_64 := 2;
 
-    procedure INVEPT (EPTP : Unsigned_64; All_Contexts : Boolean := False) is
-        D : aliased constant INVEPT_Descriptor := (EPT_Pointer => EPTP, Reserved => 0);
-        Kind : constant Unsigned_64 :=
-          (if All_Contexts or else EPTP = 0 then All_Context_EPT else Single_Context_EPT);
+    function Format_EPTP (EPTP : Unsigned_64) return Unsigned_64 is
+      (if EPTP = 0 then 0
+       elsif (EPTP and 16#FFF#) = 0 then EPTP or EPTP_Write_Back_Walk_4
+       else EPTP);
+
+    function Raw_INVEPT (Kind, Pointer : Unsigned_64) return Boolean is
+        D : aliased constant INVEPT_Descriptor := (EPT_Pointer => Pointer, Reserved => 0);
+        Failed : Unsigned_8;
     begin
-        Asm ("invept %1, %0",
+        Asm ("invept %2, %1; setna %0",
+             Outputs => Unsigned_8'Asm_Output ("=r", Failed),
              Inputs => [Unsigned_64'Asm_Input ("r", Kind),
                         INVEPT_Descriptor'Asm_Input ("m", D)],
              Clobber => "cc, memory", Volatile => True);
+        return Failed = 0;
+    end Raw_INVEPT;
+
+    procedure INVEPT (EPTP : Unsigned_64; All_Contexts : Boolean := False) is
+        Formatted : constant Unsigned_64 := Format_EPTP (EPTP);
+        OK : Boolean;
+    begin
+        if All_Contexts or else Formatted = 0 then
+            OK := Raw_INVEPT (All_Context_EPT, 0);
+        else
+            OK := Raw_INVEPT (Single_Context_EPT, Formatted);
+            if not OK
+              and then Virtualization_Features.Decode_VMX
+                         (Virtualization_Report.VMX_Values).INVEPT_All
+            then
+                OK := Raw_INVEPT (All_Context_EPT, 0);
+            end if;
+        end if;
+        if not OK then
+            raise Program_Error with "VMX INVEPT failed";
+        end if;
     end INVEPT;
 
     function cubitVmxRun (Unused : Unsigned_64; GPRs, RAX_Slot, Spec_Ctrl : System.Address)
@@ -233,7 +259,7 @@ package body VMX_Run with SPARK_Mode => Off is
         if CPU > CPU_Number'Last then
             return;
         end if;
-        EPT_Flush_Target (CPU) := EPTP;
+        EPT_Flush_Target (CPU) := Format_EPTP (EPTP);
         Asm ("mfence", Volatile => True, Clobber => "memory");
         EPT_Flush_Requested (CPU) := EPT_Flush_Requested (CPU) + 1;
     end Request_EPT_Flush;
