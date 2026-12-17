@@ -870,10 +870,16 @@ package body Netstack_Service is
    MAX_PENDING : constant := 32;
    pendingReqs : array (0 .. MAX_PENDING - 1) of PendingRequest;
 
+   --  A deferred request's answer, the way it came (defined below).
+   procedure answerError (P : PendingRequest; why : Unsigned_64 := 0);
+
    procedure releaseChannel (Index : Network_Channel_Handles.Channel_Index) is
    begin
       --  Cancel every pending completion that names this channel before its
       --  slot can be reused or its arena buffer returned to the client.
+      --  For synchronous / queued requests whose caller never received the
+      --  channel handle, send an error reply so saved reply capabilities are
+      --  consumed and the caller does not hang.
       for I in pendingReqs'Range loop
          if pendingReqs (I).kind in PENDING_CONNECT | PENDING_OPEN
            and then pendingReqs (I).channelIdx = Integer (Index)
@@ -881,6 +887,9 @@ package body Netstack_Service is
                      or else pendingReqs (I).channelHandle =
                        Network_Channel_Handles.Value (channelHandles, Index))
          then
+            if not pendingReqs (I).asyncArena then
+               answerError (pendingReqs (I));
+            end if;
             pendingReqs (I).kind := PENDING_NONE;
          end if;
       end loop;
@@ -1058,7 +1067,6 @@ package body Netstack_Service is
       and then channels (P.channelIdx).pid = P.sender);
 
    --  A deferred request's answer, the way it came (defined below).
-   procedure answerError (P : PendingRequest; why : Unsigned_64 := 0);
    procedure answerOK (P : PendingRequest; w0 : Unsigned_64);
    --  Resolver randomness: transaction IDs and source ports are a keyed
    --  PRF of a counter (unpredictable off-path, RFC 5452), keyed at start.
@@ -2019,16 +2027,24 @@ package body Netstack_Service is
    end releaseResolveBuffer;
 
    --  A query that will not be answered: its requester gets an error (a
-   --  RESOLVE's says why: Layout's Resolve_* codes), and an OPEN's
-   --  channel is released.
+   --  RESOLVE's says why: Layout's Resolve_* codes), and a synchronous OPEN's
+   --  channel is released. Async-arena OPEN callers already own the handle and
+   --  must close it via OP_NET_SHUT after observing Status_Reset.
    procedure failQuery (P : in out PendingRequest; why : Unsigned_64) is
+      Was_Open : constant Boolean := P.kind = PENDING_OPEN;
+      Is_Async : constant Boolean := P.asyncArena;
+      Ch_Idx   : constant Integer := P.channelIdx;
    begin
       releaseResolveBuffer (P);
-      answerError (P, why);
-      if P.kind = PENDING_OPEN and then P.channelIdx in channels'Range then
-         releaseChannel (P.channelIdx);
+      if Was_Open and then Ch_Idx >= 0 and then not pendingChannelValid (P) then
+         P.kind := PENDING_NONE;
+         return;
       end if;
+      answerError (P, why);
       P.kind := PENDING_NONE;
+      if Was_Open and then not Is_Async and then Ch_Idx in channels'Range then
+         releaseChannel (Ch_Idx);
+      end if;
    end failQuery;
 
    procedure openDatagram
@@ -2304,9 +2320,15 @@ package body Netstack_Service is
                   channels (chIdx).remoteIP := resolvedIP;
                   connIdx := tcpConnect (resolvedIP, pendingReqs (i).dstPort);
                   if connIdx < 0 then
-                     releaseChannel (chIdx);
-                     answerError (pendingReqs (i));
-                     pendingReqs (i).kind := PENDING_NONE;
+                     declare
+                        Is_Async : constant Boolean := pendingReqs (i).asyncArena;
+                     begin
+                        answerError (pendingReqs (i));
+                        pendingReqs (i).kind := PENDING_NONE;
+                        if not Is_Async then
+                           releaseChannel (chIdx);
+                        end if;
+                     end;
                   else
                      bindConnChannel (chIdx, connIdx);
                      connectionAuthority (connIdx) := channels (chIdx).authorityTag;
@@ -2317,11 +2339,15 @@ package body Netstack_Service is
                      pendingReqs (i).connIdx := connIdx;
                   end if;
                else
-                  if chIdx in channels'Range then
-                     releaseChannel (chIdx);
-                  end if;
-                  answerError (pendingReqs (i));
-                  pendingReqs (i).kind := PENDING_NONE;
+                  declare
+                     Is_Async : constant Boolean := pendingReqs (i).asyncArena;
+                  begin
+                     answerError (pendingReqs (i));
+                     pendingReqs (i).kind := PENDING_NONE;
+                     if not Is_Async and then chIdx in channels'Range then
+                        releaseChannel (chIdx);
+                     end if;
+                  end;
                end if;
             end;
             exit;
@@ -2721,10 +2747,19 @@ package body Netstack_Service is
    procedure discardConnection (Index : TCP_Slots.Connection_Index) is
    begin
       --  No completion may act on this discarded connection or its channel.
+      --  Complete synchronous / queued waiters with an error so reply
+      --  capabilities do not leak; signal Status_Reset to live async-arena
+      --  openers only when the channel handle is still valid.
       for I in pendingReqs'Range loop
          if pendingReqs (I).kind in PENDING_CONNECT | PENDING_OPEN
            and then pendingReqs (I).connIdx = Integer (Index)
          then
+            if not pendingReqs (I).asyncArena
+              or else pendingReqs (I).channelIdx < 0
+              or else pendingChannelValid (pendingReqs (I))
+            then
+               answerError (pendingReqs (I));
+            end if;
             pendingReqs (I).kind := PENDING_NONE;
          end if;
       end loop;
@@ -3050,15 +3085,20 @@ package body Netstack_Service is
             then
                pendingReqs (i).kind := PENDING_NONE;
             else
-               answerError (pendingReqs (i));
-               --  A failed OPEN never delivered its handle. Return its buffer
-               --  acquisition and reservation here; the caller cannot SHUT it.
-               if pendingReqs (i).kind in PENDING_CONNECT | PENDING_OPEN and then
-                 pendingReqs (i).channelIdx in channels'Range
-               then
-                  releaseChannel (pendingReqs (i).channelIdx);
-               end if;
-               pendingReqs (i).kind := PENDING_NONE;
+               declare
+                  Is_Async : constant Boolean := pendingReqs (i).asyncArena;
+                  Ch_Idx   : constant Integer := pendingReqs (i).channelIdx;
+               begin
+                  answerError (pendingReqs (i));
+                  pendingReqs (i).kind := PENDING_NONE;
+                  --  A failed synchronous OPEN never delivered its handle;
+                  --  release its channel here. An async-arena OPEN already
+                  --  delivered the handle to the caller, who will observe
+                  --  Status_Reset and release it via OP_NET_SHUT.
+                  if not Is_Async and then Ch_Idx in channels'Range then
+                     releaseChannel (Ch_Idx);
+                  end if;
+               end;
             end if;
          end if;
       end loop;
