@@ -25,6 +25,7 @@ package body CuSSH_View is
    package Keys    renames CuBit.Keys;
    package Keycaps renames CuBit.UI.Keycaps;
    package Menus   renames CuBit.UI.Menus;
+   package MsgDlg  renames CuBit.UI.Message_Dialogs;
    package Splits  renames CuBit.UI.Splits;
    package Drawers renames CuBit.UI.Drawers;
    package Popups  renames CuBit.UI.Popup_Menus;
@@ -36,6 +37,7 @@ package body CuSSH_View is
 
    use type CuBit.UI.Controls.Pointer_Action;
    use type CuBit.UI.Controls.Control_ID;
+   use type MsgDlg.Answer;
    use type Ed.Sensitivity;
    use type SSH_Session.Event_Kind;
    use type SSH_Session.Session_Phase;
@@ -1345,6 +1347,12 @@ package body CuSSH_View is
       elsif App.Auth_Modal.Open and then App.Auth_Modal.Target_Tab > Slot then
          App.Auth_Modal.Target_Tab := App.Auth_Modal.Target_Tab - 1;
       end if;
+      if MsgDlg.Is_Open (App.Host_Key_Dialog) and then App.Host_Key_Tab = Slot then
+         MsgDlg.Close (App.Host_Key_Dialog);
+         App.Host_Key_Tab := 0;
+      elsif MsgDlg.Is_Open (App.Host_Key_Dialog) and then App.Host_Key_Tab > Slot then
+         App.Host_Key_Tab := App.Host_Key_Tab - 1;
+      end if;
       Wipe_Tab_SK_PIN (T);
       if T.Net = Net_Connected and then T.Use_Tmux_CC
         and then T.Tmux_Ch /= SSH_Session.No_Channel
@@ -1825,7 +1833,17 @@ package body CuSSH_View is
       end if;
 
       SSH_Session.Initialize_Interactive (T.SSH, User);
-      SSH_Session.Set_Host_Name (T.SSH, Host);
+      SSH_Session.Set_Host_Name (T.SSH, Host, Port);
+      declare
+         KH_Text : String (1 .. 8_192);
+         KH_Len  : Natural := 0;
+         KH_OK   : Boolean := False;
+      begin
+         CuSSH_Remote_Edit.Load_Known_Hosts (App.Remote_Edit, KH_Text, KH_Len, KH_OK);
+         if KH_OK and then KH_Len > 0 then
+            SSH_Session.Load_Known_Hosts_Text (T.SSH, KH_Text (1 .. KH_Len));
+         end if;
+      end;
       if Use_Tmux then
          CuSSH_Tmux_CC.Initialize (T.Tmux);
       end if;
@@ -2493,6 +2511,88 @@ package body CuSSH_View is
       return "SHA256:" & Out_S & "...";
    end Short_FP;
 
+   procedure Open_Host_Key_Dialog
+     (App  : in out App_State;
+      Slot : in     Tab_Slot)
+   is
+      T : constant Host_Tab_Access := App.Tabs (Slot);
+   begin
+      if T = null or else T.SSH.Phase /= SSH_Session.Phase_Wait_Host_Key then
+         return;
+      end if;
+      declare
+         Host_Id : constant String := SSH_Session.Current_Host_Name (T.SSH);
+         FP_Hex  : constant String := SSH_Session.Format_Host_Key_FP_Hex (T.SSH.Host_Key_FP);
+         Msg     : constant String :=
+           "The authenticity of host '" & Host_Id & "' cannot be established." & ASCII.LF
+           & "SHA-256 fingerprint:" & ASCII.LF
+           & FP_Hex (1 .. 32) & ASCII.LF
+           & FP_Hex (33 .. 64) & ASCII.LF & ASCII.LF
+           & "Trust and pin this host key to known_hosts?";
+      begin
+         App.Host_Key_Tab := Slot;
+         MsgDlg.Open (App.Host_Key_Dialog, MsgDlg.Confirm, "Verify SSH Host Key", Msg);
+         MsgDlg.Layout (App.Host_Key_Dialog, (0, 0, App.Width, App.Height));
+      end;
+   end Open_Host_Key_Dialog;
+
+   procedure Resolve_Host_Key_Dialog
+     (App      : in out App_State;
+      Approved : in     Boolean)
+   is
+      Slot : constant Natural := App.Host_Key_Tab;
+   begin
+      MsgDlg.Close (App.Host_Key_Dialog);
+      App.Host_Key_Tab := 0;
+      if Slot in 1 .. App.Tab_Count and then App.Tabs (Slot) /= null then
+         declare
+            T : constant Host_Tab_Access := App.Tabs (Slot);
+         begin
+            if T.SSH.Phase = SSH_Session.Phase_Wait_Host_Key then
+               SSH_Session.Complete_Host_Key_Approval (T.SSH, Approved);
+               if Approved then
+                  declare
+                     KH_Text : String (1 .. 8_192);
+                     KH_Len  : Natural := 0;
+                     Save_OK : Boolean := False;
+                  begin
+                     SSH_Session.Format_Known_Hosts_Text (T.SSH, KH_Text, KH_Len);
+                     if KH_Len > 0 then
+                        CuSSH_Remote_Edit.Save_Known_Hosts
+                          (App.Remote_Edit, KH_Text (1 .. KH_Len), Save_OK);
+                     end if;
+                  end;
+                  Write_Local_Banner
+                    (T.Panes (1),
+                     ASCII.ESC & "[32mHost key " & Short_FP (T.SSH.Host_Key_FP)
+                     & " approved and pinned to known_hosts." & ASCII.ESC & "[0m"
+                     & ASCII.CR & ASCII.LF);
+                  Set_Status (App, "Host key pinned for " & T.Host (1 .. T.Host_Len));
+               else
+                  T.Net := Net_Error;
+                  if App.Has_Net then
+                     CuBit.Net_Channels.Close (T.Stream, App.Net_EP);
+                  end if;
+                  Write_Local_Banner
+                    (T.Panes (1),
+                     ASCII.ESC & "[1;31mHost key rejected — connection aborted."
+                     & ASCII.ESC & "[0m" & ASCII.CR & ASCII.LF);
+                  Set_Status (App, "Host key rejected for " & T.Host (1 .. T.Host_Len));
+               end if;
+            end if;
+         end;
+      end if;
+      --  If another tab is also paused awaiting host-key approval, prompt it next.
+      for S_Idx in 1 .. App.Tab_Count loop
+         if App.Tabs (S_Idx) /= null
+           and then App.Tabs (S_Idx).SSH.Phase = SSH_Session.Phase_Wait_Host_Key
+         then
+            Open_Host_Key_Dialog (App, S_Idx);
+            exit;
+         end if;
+      end loop;
+   end Resolve_Host_Key_Dialog;
+
    procedure Pump_Tab
      (App        : in out App_State;
       T          : Host_Tab_Access;
@@ -2859,11 +2959,23 @@ package body CuSSH_View is
             when SSH_Session.Evt_Need_Host_Key =>
                Write_Local_Banner
                  (T.Panes (1),
-                  ASCII.ESC & "[33mNew host key " & Short_FP (T.SSH.Host_Key_FP)
-                  & " for " & T.Host (1 .. T.Host_Len)
-                  & " approved and pinned in this session" & ASCII.ESC & "[0m"
+                  ASCII.ESC & "[1;33mUnknown SSH host key for "
+                  & SSH_Session.Current_Host_Name (T.SSH)
+                  & ": " & Short_FP (T.SSH.Host_Key_FP)
+                  & " — awaiting explicit approval..." & ASCII.ESC & "[0m"
                   & ASCII.CR & ASCII.LF);
-               SSH_Session.Complete_Host_Key_Approval (T.SSH, True);
+               if Is_Active then
+                  Set_Status (App, "Verify host key for " & T.Host (1 .. T.Host_Len));
+               end if;
+               if not MsgDlg.Is_Open (App.Host_Key_Dialog) then
+                  for S_Idx in 1 .. App.Tab_Count loop
+                     if App.Tabs (S_Idx) = T then
+                        Open_Host_Key_Dialog (App, S_Idx);
+                        exit;
+                     end if;
+                  end loop;
+               end if;
+               return;
 
             when SSH_Session.Evt_Need_Auth =>
                declare
@@ -4283,7 +4395,8 @@ package body CuSSH_View is
       Colors       : constant Theme := Current_Theme;
       T            : constant Host_Tab_Access := Active_Tab_Ptr (App);
       Modal_Active : constant Boolean :=
-        App.Modal.Open or else App.Auth_Modal.Open
+        MsgDlg.Is_Open (App.Host_Key_Dialog)
+        or else App.Modal.Open or else App.Auth_Modal.Open
         or else App.About_Open or else App.Upload_Modal.Open;
       Menu_Open    : constant Boolean := Menus.Is_Open (App.Menu_State);
       Full_Box     : constant Rect := (0, 0, App.Width, App.Height);
@@ -5099,8 +5212,11 @@ package body CuSSH_View is
          Popup_Width => Menus.Required_Width (App.Menu_Model),
          Row_Height  => M.Row_Height);
 
-      --  5. Overlays drawn last: Connect / Auth / Broadcast Upload / About modals or Touch banner
-      if App.Modal.Open then
+      --  5. Overlays drawn last: Host-Key Confirm / Connect / Auth / Broadcast Upload / About modals or Touch banner
+      if MsgDlg.Is_Open (App.Host_Key_Dialog) then
+         CuBit.UI.Controls.Add_Surface (Controls, ID_AUTH_SHIELD, Full_Box);
+         MsgDlg.Draw (C, App.Host_Key_Dialog, Full_Box, Colors, App.Hover_X, App.Hover_Y);
+      elsif App.Modal.Open then
          CuBit.UI.Controls.Add_Surface (Controls, ID_MOD_SHIELD, Full_Box);
          Draw_Connect_Modal (App, C, UI, Controls, Full_Box);
       elsif App.Auth_Modal.Open then
@@ -5428,6 +5544,24 @@ package body CuSSH_View is
          end;
       end if;
 
+      --  1b. Window-modal SSH host-key verification dialog traps keyboard
+      if MsgDlg.Is_Open (App.Host_Key_Dialog) then
+         declare
+            Chord : constant Keys.Chord :=
+              (Pressed => Key, Modifiers => [Keys.Shift => Shift, Keys.Ctrl => Ctrl, Keys.Alt => Alt, others => False]);
+            Ans   : MsgDlg.Answer := MsgDlg.No_Answer;
+         begin
+            MsgDlg.Handle_Key (App.Host_Key_Dialog, Chord, Ans);
+            if Ans = MsgDlg.Accepted then
+               Resolve_Host_Key_Dialog (App, Approved => True);
+            elsif Ans = MsgDlg.Cancelled then
+               Resolve_Host_Key_Dialog (App, Approved => False);
+            end if;
+            Dirty_Flag := True;
+            return;
+         end;
+      end if;
+
       --  2. Connect Modal & Post-KEX Auth Modal keyboard navigation
       if App.Modal.Open then
          Dirty_Flag := True;
@@ -5704,7 +5838,9 @@ package body CuSSH_View is
       if Codepoint < 32 or else Codepoint = 127 then
          return;
       end if;
-      if App.About_Open or else Menus.Is_Open (App.Menu_State) then
+      if MsgDlg.Is_Open (App.Host_Key_Dialog)
+        or else App.About_Open or else Menus.Is_Open (App.Menu_State)
+      then
          return;
       end if;
       if App.Modal.Open or else App.Auth_Modal.Open or else App.Upload_Modal.Open then
@@ -5754,6 +5890,7 @@ package body CuSSH_View is
          Tip_Dmg : Rect;
       begin
          if Action = CuBit.UI.Controls.Pointer_Move
+           and then not MsgDlg.Is_Open (App.Host_Key_Dialog)
            and then not App.Modal.Open and then not App.Auth_Modal.Open
            and then not App.Upload_Modal.Open and then not App.About_Open
            and then not Menus.Is_Open (App.Menu_State)
@@ -5782,6 +5919,23 @@ package body CuSSH_View is
             if Handled then
                return;
             end if;
+         end;
+      end if;
+
+      --  1b. Window-modal SSH host-key verification dialog traps pointer
+      if MsgDlg.Is_Open (App.Host_Key_Dialog) then
+         declare
+            Ans : MsgDlg.Answer := MsgDlg.No_Answer;
+         begin
+            MsgDlg.Layout (App.Host_Key_Dialog, (0, 0, App.Width, App.Height));
+            MsgDlg.Handle_Pointer (App.Host_Key_Dialog, Action, X, Y, Ans);
+            if Ans = MsgDlg.Accepted then
+               Resolve_Host_Key_Dialog (App, Approved => True);
+            elsif Ans = MsgDlg.Cancelled then
+               Resolve_Host_Key_Dialog (App, Approved => False);
+            end if;
+            Dirty_Flag := True;
+            return;
          end;
       end if;
 
@@ -6642,7 +6796,9 @@ package body CuSSH_View is
       if Text'Length = 0 then
          return;
       end if;
-      if App.About_Open or else Menus.Is_Open (App.Menu_State) then
+      if MsgDlg.Is_Open (App.Host_Key_Dialog)
+        or else App.About_Open or else Menus.Is_Open (App.Menu_State)
+      then
          return;
       end if;
       if App.Modal.Open or else App.Auth_Modal.Open or else App.Upload_Modal.Open then

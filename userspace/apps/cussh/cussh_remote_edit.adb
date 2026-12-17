@@ -393,4 +393,55 @@ package body CuSSH_Remote_Edit is
       end;
    end Save_Recent_Hosts;
 
+   Known_Hosts_Path : constant String := "@nvme:0/Documents/known_hosts";
+
+   procedure Load_Known_Hosts
+     (M        : in out Manager;
+      Text_Out : out    String;
+      Text_Len : out    Natural;
+      OK       : out    Boolean)
+   is
+      Buf : Byte_Seq (0 .. N32 (Natural'Min (Text_Out'Length, 8_192)) - 1) := [others => 0];
+      Got : N32 := 0;
+   begin
+      Text_Out := [others => ' '];
+      Text_Len := 0;
+      OK := False;
+      if Text_Out'Length = 0 then
+         return;
+      end if;
+      Read_Local_File (M, Known_Hosts_Path, Buf, Got, OK);
+      if OK and then Got > 0 then
+         declare
+            N : constant Natural := Natural'Min (Natural (Got), Text_Out'Length);
+         begin
+            for I in 0 .. N - 1 loop
+               Text_Out (Text_Out'First + I) := Character'Val (Natural (Buf (N32 (I))));
+            end loop;
+            Text_Len := N;
+         end;
+      end if;
+   end Load_Known_Hosts;
+
+   procedure Save_Known_Hosts
+     (M    : in out Manager;
+      Text : in     String;
+      OK   : out    Boolean)
+   is
+      N : constant Natural := Natural'Min (Text'Length, 8_192);
+   begin
+      OK := False;
+      if N = 0 then
+         return;
+      end if;
+      declare
+         Buf : Byte_Seq (0 .. N32 (N) - 1);
+      begin
+         for I in 0 .. N - 1 loop
+            Buf (N32 (I)) := Byte (Character'Pos (Text (Text'First + I)));
+         end loop;
+         Write_Local_File (M, Known_Hosts_Path, Buf, OK);
+      end;
+   end Save_Known_Hosts;
+
 end CuSSH_Remote_Edit;

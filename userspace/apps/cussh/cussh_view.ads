@@ -26,6 +26,7 @@ with CuBit.UI.Controls;
 with CuBit.UI.Drawers;
 with CuBit.UI.Editor;
 with CuBit.UI.Menus;
+with CuBit.UI.Message_Dialogs;
 with CuBit.UI.Popup_Menus;
 with CuBit.UI.Splits;
 with CuBit.UI.State;
@@ -330,9 +331,11 @@ package CuSSH_View is
       Tips         : CuBit.UI.Tooltips.Tip_Table;
       Tip          : CuBit.UI.Tooltips.Tooltip;
 
-      --  Connect / Auth / About / Broadcast Upload 3D modals
+      --  Connect / Auth / Host-Key Verification / About / Broadcast Upload 3D modals
       Modal            : Connect_Modal_State;
       Auth_Modal       : Auth_Modal_State;
+      Host_Key_Dialog  : CuBit.UI.Message_Dialogs.Dialog;
+      Host_Key_Tab     : Natural range 0 .. Max_Tabs := 0;
       Upload_Modal     : Broadcast_Upload_Modal;
       About_Open       : Boolean := False;
       About_Box_Rect   : Rect := (others => 0);

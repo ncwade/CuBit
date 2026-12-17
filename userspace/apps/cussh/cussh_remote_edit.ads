@@ -95,6 +95,19 @@ package CuSSH_Remote_Edit is
       Text : in     String;
       OK   : out    Boolean);
 
+   --  Persist / load pinned SSH host keys (`<host_id> <64-hex-sha256>`)
+   --  under @nvme:0/Documents/known_hosts (shared with ssh.app).
+   procedure Load_Known_Hosts
+     (M        : in out Manager;
+      Text_Out : out    String;
+      Text_Len : out    Natural;
+      OK       : out    Boolean);
+
+   procedure Save_Known_Hosts
+     (M    : in out Manager;
+      Text : in     String;
+      OK   : out    Boolean);
+
    --  Read a local CuBit file (`@nvme:0/...`) into Out_Buf for upload/broadcast.
    procedure Read_Local_File
      (M       : in out Manager;

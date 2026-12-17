@@ -228,13 +228,23 @@ package SSH_Session is
      (S.Auth_Methods (1 .. S.Auth_Meth_Len));
    function Server_Accepts_Method (S : Session; Method : String) return Boolean;
 
-   --  Host-key pinning: set the target host name for this connection and
-   --  load persistent known_hosts pins (host name -> SHA-256 host-key FP).
-   --  An unknown host pauses in Phase_Wait_Host_Key and raises
-   --  Evt_Need_Host_Key; Complete_Host_Key_Approval records/accepts it or
-   --  rejects it. A pinned host with a different key fails closed.
-   procedure Set_Host_Name (S : in out Session; Host : String);
+   --  Host-key pinning: set the target host name (and optional non-22 port,
+   --  formatted canonically as "[host]:port") and load/format persistent
+   --  known_hosts pins ("<host_id> <64-hex-sha256>\n"). An unknown host
+   --  pauses in Phase_Wait_Host_Key (leaving buffered RX packets untouched)
+   --  and raises Evt_Need_Host_Key; Complete_Host_Key_Approval pins/accepts
+   --  or rejects it. A pinned host with a mismatched key fails closed.
+   procedure Set_Host_Name
+     (S    : in out Session;
+      Host : in     String;
+      Port : in     Unsigned_16 := 22);
    procedure Add_Known_Host (S : in out Session; Host : String; FP : Bytes_32);
+   procedure Load_Known_Hosts_Text (S : in out Session; Text : String);
+   procedure Format_Known_Hosts_Text
+     (S        : in     Session;
+      Out_Text :    out String;
+      Out_Len  :    out Natural);
+   function Format_Host_Key_FP_Hex (FP : Bytes_32) return String;
    procedure Complete_Host_Key_Approval (S : in out Session; Approved : Boolean);
    function Current_Host_Name (S : Session) return String;
    function Host_Key_Authenticated (S : Session) return Boolean is

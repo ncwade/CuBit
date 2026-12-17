@@ -40,7 +40,26 @@ procedure Main is
    use type SSH_Session.Event_Kind;
    use type FS.Open_Options;
 
-   Ring_Size : constant := 32_768;
+   Ring_Size        : constant := 32_768;
+   Known_Hosts_Path : constant String := "@nvme:0/Documents/known_hosts";
+
+   function Parse_Port (S : String) return Unsigned_16 is
+      Acc : Unsigned_32 := 0;
+   begin
+      if S'Length = 0 then
+         return 22;
+      end if;
+      for C of S loop
+         if C not in '0' .. '9' then
+            return 22;
+         end if;
+         Acc := Acc * 10 + Unsigned_32 (Character'Pos (C) - Character'Pos ('0'));
+         if Acc > 65_535 then
+            return 22;
+         end if;
+      end loop;
+      return (if Acc = 0 then 22 else Unsigned_16 (Acc));
+   end Parse_Port;
 
    procedure Say (Msg : String) is
    begin
@@ -204,7 +223,8 @@ procedure Main is
    end Load_Local_File;
 
    procedure Run_Client
-     (Host, Port_Str, User, Auth_Mode, Secret, Op, Arg1, Arg2 : String)
+     (Host, Port_Str, User, Auth_Mode, Secret, Op, Arg1, Arg2 : String;
+      Host_Key_Policy : String := "")
    is
       type Session_Access is access SSH_Session.Session;
       Arena     : NC.Arena;
@@ -531,10 +551,50 @@ procedure Main is
          end loop;
       end Advance_SFTP;
 
-      RX_Buf : Byte_Seq (0 .. 16_383);
-      Got    : Natural;
-      Acc    : N32;
-      Ready  : Boolean;
+      RX_Buf     : Byte_Seq (0 .. 16_383);
+      Got        : Natural;
+      Acc        : N32;
+      Ready      : Boolean;
+      Accept_New : Boolean := False;
+
+      procedure Load_Persistent_Known_Hosts is
+         KH_Buf : Byte_Seq (0 .. 8_191) := [others => 0];
+         KH_Len : N32 := 0;
+         KH_OK  : Boolean := False;
+      begin
+         Load_Local_File (Known_Hosts_Path, KH_Buf, KH_Len, KH_OK);
+         if KH_OK and then KH_Len > 0 then
+            declare
+               Txt : String (1 .. Natural (KH_Len));
+            begin
+               for I in 0 .. Natural (KH_Len) - 1 loop
+                  Txt (I + 1) := Character'Val (Natural (KH_Buf (N32 (I))));
+               end loop;
+               SSH_Session.Load_Known_Hosts_Text (S, Txt);
+            end;
+         end if;
+      end Load_Persistent_Known_Hosts;
+
+      procedure Save_Persistent_Known_Hosts is
+         Txt    : String (1 .. 8_192) := [others => ' '];
+         TLen   : Natural := 0;
+         W_OK   : Boolean := False;
+      begin
+         SSH_Session.Format_Known_Hosts_Text (S, Txt, TLen);
+         if TLen > 0 then
+            declare
+               Out_B : Byte_Seq (0 .. N32 (TLen) - 1);
+            begin
+               for I in 0 .. TLen - 1 loop
+                  Out_B (N32 (I)) := Byte (Character'Pos (Txt (I + 1)));
+               end loop;
+               Save_Local_File (Known_Hosts_Path, Out_B, W_OK);
+            end;
+         end if;
+         if not W_OK then
+            Say ("WARN: failed to persist " & Known_Hosts_Path);
+         end if;
+      end Save_Persistent_Known_Hosts;
    begin
       if Auth_Mode = "ed25519" then
          declare
@@ -555,7 +615,47 @@ procedure Main is
       else
          SSH_Session.Initialize_Password (S, User, Secret);
       end if;
-      SSH_Session.Set_Host_Name (S, Host);
+      SSH_Session.Set_Host_Name (S, Host, Parse_Port (Port_Str));
+      Load_Persistent_Known_Hosts;
+
+      if Host_Key_Policy = "--accept-new-host-key" then
+         Accept_New := True;
+      elsif Host_Key_Policy'Length > 11
+        and then Host_Key_Policy (Host_Key_Policy'First .. Host_Key_Policy'First + 10) = "--host-key="
+      then
+         declare
+            Pin_Hex : constant String :=
+              Host_Key_Policy (Host_Key_Policy'First + 11 .. Host_Key_Policy'Last);
+            Pin_FP  : Bytes_32;
+            Pin_OK  : Boolean := False;
+         begin
+            Parse_Hex (Pin_Hex, Pin_FP, Pin_OK);
+            if not Pin_OK then
+               Say ("FAIL: invalid 64-hex --host-key fingerprint");
+               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+               return;
+            end if;
+            SSH_Session.Add_Known_Host (S, SSH_Session.Current_Host_Name (S), Pin_FP);
+         end;
+      elsif Host_Key_Policy'Length = 64 then
+         declare
+            Pin_FP : Bytes_32;
+            Pin_OK : Boolean := False;
+         begin
+            Parse_Hex (Host_Key_Policy, Pin_FP, Pin_OK);
+            if Pin_OK then
+               SSH_Session.Add_Known_Host (S, SSH_Session.Current_Host_Name (S), Pin_FP);
+            else
+               Say ("FAIL: invalid 64-hex host key pin");
+               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+               return;
+            end if;
+         end;
+      elsif Host_Key_Policy'Length > 0 then
+         Say ("FAIL: unrecognized host-key option: " & Host_Key_Policy);
+         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+         return;
+      end if;
 
       NC.Create_Arena (Arena, Net_EP, Ring_Size, Ring_Size, 1, Arena_OK);
       if not Arena_OK then
@@ -591,8 +691,24 @@ procedure Main is
 
             case Evt.Kind is
                when SSH_Session.Evt_Need_Host_Key =>
-                  Say ("NEW HOST KEY " & Host & " fingerprint accepted on first use");
-                  SSH_Session.Complete_Host_Key_Approval (S, True);
+                  declare
+                     Host_Id : constant String := SSH_Session.Current_Host_Name (S);
+                     FP_Hex  : constant String := SSH_Session.Format_Host_Key_FP_Hex (S.Host_Key_FP);
+                  begin
+                     if Accept_New then
+                        Say ("PINNING NEW HOST KEY " & Host_Id & " sha256:" & FP_Hex);
+                        SSH_Session.Complete_Host_Key_Approval (S, True);
+                        Save_Persistent_Known_Hosts;
+                     else
+                        Say ("FAIL: UNKNOWN HOST KEY " & Host_Id & " sha256:" & FP_Hex
+                             & " (add to " & Known_Hosts_Path
+                             & ", pass --host-key=<sha256>, or pass --accept-new-host-key)");
+                        SSH_Session.Complete_Host_Key_Approval (S, False);
+                        Exec_Done := True;
+                        SFTP_Done := True;
+                        exit;
+                     end if;
+                  end;
 
                when SSH_Session.Evt_Connected =>
                   Say ("CONNECTED kex=" & KEX_Name (S.Negotiated.KEX)
@@ -716,15 +832,29 @@ begin
    end if;
 
    if Arg_N >= 7 then
-      Run_Client
-        (Host      => Ada.Command_Line.Argument (1),
-         Port_Str  => Ada.Command_Line.Argument (2),
-         User      => Ada.Command_Line.Argument (3),
-         Auth_Mode => Ada.Command_Line.Argument (4),
-         Secret    => Ada.Command_Line.Argument (5),
-         Op        => Ada.Command_Line.Argument (6),
-         Arg1      => Ada.Command_Line.Argument (7),
-         Arg2      => (if Arg_N >= 8 then Ada.Command_Line.Argument (8) else ""));
+      declare
+         Op_Arg   : constant String := Ada.Command_Line.Argument (6);
+         Arg2_Val : constant String :=
+           (if Arg_N >= 8 and then Op_Arg in "sftp-get" | "sftp-put"
+            then Ada.Command_Line.Argument (8)
+            else "");
+         HK_Pol   : constant String :=
+           (if Op_Arg in "sftp-get" | "sftp-put" then
+               (if Arg_N >= 9 then Ada.Command_Line.Argument (9) else "")
+            else
+               (if Arg_N >= 8 then Ada.Command_Line.Argument (8) else ""));
+      begin
+         Run_Client
+           (Host            => Ada.Command_Line.Argument (1),
+            Port_Str        => Ada.Command_Line.Argument (2),
+            User            => Ada.Command_Line.Argument (3),
+            Auth_Mode       => Ada.Command_Line.Argument (4),
+            Secret          => Ada.Command_Line.Argument (5),
+            Op              => Op_Arg,
+            Arg1            => Ada.Command_Line.Argument (7),
+            Arg2            => Arg2_Val,
+            Host_Key_Policy => HK_Pol);
+      end;
       return;
    end if;
 
@@ -734,8 +864,8 @@ begin
       Cfg_Buf : Byte_Seq (0 .. 4095) := [others => 0];
       Cfg_Len : N32 := 0;
       Cfg_OK  : Boolean := False;
-      Lines   : array (1 .. 8) of String (1 .. 256) := [others => [others => ' ']];
-      LLens   : array (1 .. 8) of Natural := [others => 0];
+      Lines   : array (1 .. 9) of String (1 .. 256) := [others => [others => ' ']];
+      LLens   : array (1 .. 9) of Natural := [others => 0];
       L_Idx   : Natural := 1;
    begin
       Load_Local_File ("@nvme:0/Documents/ssh-test.cfg", Cfg_Buf, Cfg_Len, Cfg_OK);
@@ -745,7 +875,7 @@ begin
                Ch : constant Character := Character'Val (Natural (Cfg_Buf (I)));
             begin
                if Ch = ASCII.LF then
-                  if L_Idx < 8 then
+                  if L_Idx < 9 then
                      L_Idx := L_Idx + 1;
                   end if;
                elsif Ch /= ASCII.CR then
@@ -758,19 +888,20 @@ begin
          end loop;
          if LLens (1) > 0 and then LLens (7) > 0 then
             Run_Client
-              (Host      => Lines (1) (1 .. LLens (1)),
-               Port_Str  => Lines (2) (1 .. LLens (2)),
-               User      => Lines (3) (1 .. LLens (3)),
-               Auth_Mode => Lines (4) (1 .. LLens (4)),
-               Secret    => Lines (5) (1 .. LLens (5)),
-               Op        => Lines (6) (1 .. LLens (6)),
-               Arg1      => Lines (7) (1 .. LLens (7)),
-               Arg2      => Lines (8) (1 .. LLens (8)));
+              (Host            => Lines (1) (1 .. LLens (1)),
+               Port_Str        => Lines (2) (1 .. LLens (2)),
+               User            => Lines (3) (1 .. LLens (3)),
+               Auth_Mode       => Lines (4) (1 .. LLens (4)),
+               Secret          => Lines (5) (1 .. LLens (5)),
+               Op              => Lines (6) (1 .. LLens (6)),
+               Arg1            => Lines (7) (1 .. LLens (7)),
+               Arg2            => Lines (8) (1 .. LLens (8)),
+               Host_Key_Policy => Lines (9) (1 .. LLens (9)));
             return;
          end if;
       end if;
    end;
 
-   Say ("usage: ssh.app <host> <port> <user> <password|ed25519> <secret> <exec|sftp-ls|sftp-get|sftp-put|self-test> <arg> [arg2]");
+   Say ("usage: ssh.app <host> <port> <user> <password|ed25519> <secret> <exec|sftp-ls|sftp-get|sftp-put|self-test> <arg> [arg2] [--host-key=<64hex>|--accept-new-host-key]");
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
 end Main;

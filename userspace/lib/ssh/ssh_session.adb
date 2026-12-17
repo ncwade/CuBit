@@ -82,14 +82,124 @@ package body SSH_Session is
       return True;
    end Bytes_Equal;
 
-   procedure Set_Host_Name (S : in out Session; Host : String) is
-      N : constant Natural := Natural'Min (Host'Length, S.Host_Name'Length);
+   function To_Lower_ASCII (C : Character) return Character is
+     (if C in 'A' .. 'Z'
+      then Character'Val (Character'Pos (C) + 32)
+      else C);
+
+   function Hex_Digit (Nib : Byte) return Character is
+      Digits_S : constant String (1 .. 16) := "0123456789abcdef";
    begin
-      S.Host_Name := [others => ' '];
-      if N > 0 then
-         S.Host_Name (1 .. N) := Host (Host'First .. Host'First + N - 1);
+      return Digits_S (Natural (Nib and 16#0F#) + 1);
+   end Hex_Digit;
+
+   function Format_Host_Key_FP_Hex (FP : Bytes_32) return String is
+      Res : String (1 .. 64);
+   begin
+      for I in N32 range 0 .. 31 loop
+         Res (Natural (I) * 2 + 1) := Hex_Digit (Shift_Right (FP (I), 4));
+         Res (Natural (I) * 2 + 2) := Hex_Digit (FP (I));
+      end loop;
+      return Res;
+   end Format_Host_Key_FP_Hex;
+
+   procedure Parse_Hex_FP (S : String; FP : out Bytes_32; OK : out Boolean) is
+      function Decode_Nib (C : Character; Val : out Byte) return Boolean is
+      begin
+         if C in '0' .. '9' then
+            Val := Byte (Character'Pos (C) - Character'Pos ('0'));
+            return True;
+         elsif C in 'a' .. 'f' then
+            Val := Byte (10 + Character'Pos (C) - Character'Pos ('a'));
+            return True;
+         elsif C in 'A' .. 'F' then
+            Val := Byte (10 + Character'Pos (C) - Character'Pos ('A'));
+            return True;
+         end if;
+         Val := 0;
+         return False;
+      end Decode_Nib;
+      Hi, Lo : Byte;
+   begin
+      FP := [others => 0];
+      OK := False;
+      if S'Length /= 64 then
+         return;
       end if;
-      S.Host_Name_Len := N;
+      for I in N32 range 0 .. 31 loop
+         if not Decode_Nib (S (S'First + Natural (I) * 2), Hi)
+           or else not Decode_Nib (S (S'First + Natural (I) * 2 + 1), Lo)
+         then
+            FP := [others => 0];
+            return;
+         end if;
+         FP (I) := Shift_Left (Hi, 4) or Lo;
+      end loop;
+      OK := True;
+   end Parse_Hex_FP;
+
+   procedure Normalize_Host_Id
+     (Host    : in     String;
+      Port    : in     Unsigned_16;
+      Out_Buf :    out String;
+      Out_Len :    out Natural)
+   is
+      First : Natural := Host'First;
+      Last  : Natural := Host'Last;
+      Pos   : Natural := 0;
+
+      procedure Append (C : Character) is
+      begin
+         if Pos < Out_Buf'Length then
+            Out_Buf (Out_Buf'First + Pos) := C;
+            Pos := Pos + 1;
+         end if;
+      end Append;
+   begin
+      Out_Buf := [others => ' '];
+      Out_Len := 0;
+      while First <= Last and then Host (First) in ' ' | ASCII.HT | ASCII.CR | ASCII.LF loop
+         First := First + 1;
+      end loop;
+      while Last >= First and then Host (Last) in ' ' | ASCII.HT | ASCII.CR | ASCII.LF loop
+         Last := Last - 1;
+      end loop;
+      if First > Last then
+         return;
+      end if;
+      if Port /= 22 and then Host (First) /= '[' then
+         Append ('[');
+         for I in First .. Last loop
+            Append (To_Lower_ASCII (Host (I)));
+         end loop;
+         Append (']');
+         Append (':');
+         declare
+            P_Img : constant String := Unsigned_16'Image (Port);
+         begin
+            for I in P_Img'Range loop
+               if P_Img (I) in '0' .. '9' then
+                  Append (P_Img (I));
+               end if;
+            end loop;
+         end;
+      else
+         for I in First .. Last loop
+            Append (To_Lower_ASCII (Host (I)));
+         end loop;
+      end if;
+      Out_Len := Pos;
+   end Normalize_Host_Id;
+
+   procedure Set_Host_Name
+     (S    : in out Session;
+      Host : in     String;
+      Port : in     Unsigned_16 := 22)
+   is
+      Len : Natural := 0;
+   begin
+      Normalize_Host_Id (Host, Port, S.Host_Name, Len);
+      S.Host_Name_Len := Len;
    end Set_Host_Name;
 
    function Current_Host_Name (S : Session) return String is
@@ -97,12 +207,14 @@ package body SSH_Session is
       else S.Host_Name (1 .. S.Host_Name_Len));
 
    procedure Add_Known_Host (S : in out Session; Host : String; FP : Bytes_32) is
-      N : constant Natural := Natural'Min (Host'Length, 255);
+      Norm : String (1 .. 255);
+      N    : Natural := 0;
    begin
+      Normalize_Host_Id (Host, 22, Norm, N);
       if N = 0 then return; end if;
       for I in 1 .. S.Known_Host_Count loop
          if S.Known_Hosts (I).Host_Len = N
-           and then S.Known_Hosts (I).Host (1 .. N) = Host (Host'First .. Host'First + N - 1)
+           and then S.Known_Hosts (I).Host (1 .. N) = Norm (1 .. N)
          then
             S.Known_Hosts (I).FP := FP;
             return;
@@ -112,10 +224,90 @@ package body SSH_Session is
          S.Known_Host_Count := S.Known_Host_Count + 1;
          S.Known_Hosts (S.Known_Host_Count) :=
            (Host => [others => ' '], Host_Len => N, FP => FP);
-         S.Known_Hosts (S.Known_Host_Count).Host (1 .. N) :=
-           Host (Host'First .. Host'First + N - 1);
+         S.Known_Hosts (S.Known_Host_Count).Host (1 .. N) := Norm (1 .. N);
       end if;
    end Add_Known_Host;
+
+   procedure Load_Known_Hosts_Text (S : in out Session; Text : String) is
+      Pos : Natural := Text'First;
+   begin
+      while Pos <= Text'Last loop
+         declare
+            Line_Start : constant Natural := Pos;
+            Line_End   : Natural := Pos;
+         begin
+            while Line_End <= Text'Last and then Text (Line_End) /= ASCII.LF loop
+               Line_End := Line_End + 1;
+            end loop;
+            declare
+               L_First : Natural := Line_Start;
+               L_Last  : Natural := (if Line_End > Line_Start then Line_End - 1 else Line_Start - 1);
+               Sep     : Natural := 0;
+               FP_First : Natural;
+               FP      : Bytes_32;
+               FP_OK   : Boolean := False;
+            begin
+               while L_Last >= L_First and then Text (L_Last) in ASCII.CR | ' ' | ASCII.HT loop
+                  L_Last := L_Last - 1;
+               end loop;
+               while L_First <= L_Last and then Text (L_First) in ' ' | ASCII.HT loop
+                  L_First := L_First + 1;
+               end loop;
+               if L_First <= L_Last and then Text (L_First) /= '#' then
+                  for I in L_First .. L_Last loop
+                     if Text (I) in ' ' | ASCII.HT then
+                        Sep := I;
+                        exit;
+                     end if;
+                  end loop;
+                  if Sep > L_First then
+                     FP_First := Sep + 1;
+                     while FP_First <= L_Last and then Text (FP_First) in ' ' | ASCII.HT loop
+                        FP_First := FP_First + 1;
+                     end loop;
+                     if FP_First <= L_Last then
+                        Parse_Hex_FP (Text (FP_First .. L_Last), FP, FP_OK);
+                        if FP_OK then
+                           Add_Known_Host (S, Text (L_First .. Sep - 1), FP);
+                        end if;
+                     end if;
+                  end if;
+               end if;
+            end;
+            exit when Line_End > Text'Last;
+            Pos := Line_End + 1;
+         end;
+      end loop;
+   end Load_Known_Hosts_Text;
+
+   procedure Format_Known_Hosts_Text
+     (S        : in     Session;
+      Out_Text :    out String;
+      Out_Len  :    out Natural)
+   is
+      Pos : Natural := 0;
+   begin
+      Out_Text := [others => ' '];
+      Out_Len := 0;
+      for I in 1 .. S.Known_Host_Count loop
+         declare
+            H   : constant String := S.Known_Hosts (I).Host (1 .. S.Known_Hosts (I).Host_Len);
+            Hex : constant String := Format_Host_Key_FP_Hex (S.Known_Hosts (I).FP);
+            Need : constant Natural := H'Length + 1 + Hex'Length + 1;
+         begin
+            exit when Pos + Need > Out_Text'Length;
+            Out_Text (Out_Text'First + Pos .. Out_Text'First + Pos + H'Length - 1) := H;
+            Pos := Pos + H'Length;
+            Out_Text (Out_Text'First + Pos) := ' ';
+            Pos := Pos + 1;
+            Out_Text (Out_Text'First + Pos .. Out_Text'First + Pos + Hex'Length - 1) := Hex;
+            Pos := Pos + Hex'Length;
+            Out_Text (Out_Text'First + Pos) := ASCII.LF;
+            Pos := Pos + 1;
+         end;
+      end loop;
+      Out_Len := Pos;
+   end Format_Known_Hosts_Text;
 
    procedure Activate_Client_NewKeys (S : in out Session) is
       NK : Byte_Seq (0 .. Max_Packet_Bytes - 1) := [others => 0];
@@ -137,14 +329,20 @@ package body SSH_Session is
          return;
       end if;
       if not Approved then
+         SSH_KEX.Sanitize (S.Pending_Keys);
+         S.Has_Pending_K := False;
          Set_Error (S, "SSH host key was not approved");
          return;
       end if;
       if S.Host_Name_Len = 0 then
+         SSH_KEX.Sanitize (S.Pending_Keys);
+         S.Has_Pending_K := False;
          Set_Error (S, "SSH host key verification requires a host name");
          return;
       end if;
-      if S.Known_Host_Count >= Max_Known_Hosts then
+      if S.Known_Host_Count = Max_Known_Hosts then
+         SSH_KEX.Sanitize (S.Pending_Keys);
+         S.Has_Pending_K := False;
          Set_Error (S, "SSH known_hosts store is full");
          return;
       end if;
@@ -568,7 +766,10 @@ package body SSH_Session is
    procedure Poll_Event (S : in out Session; E : out Event) is
    begin
       E := (others => <>);
-      if S.Phase in Phase_Init | Phase_Closed | Phase_Error then
+      --  While paused in Phase_Wait_Host_Key waiting for explicit user/caller
+      --  approval, do NOT consume packets from S.RX_Buf (servers typically
+      --  pipeline SSH_MSG_NEWKEYS immediately after KEX_ECDH_REPLY).
+      if S.Phase in Phase_Init | Phase_Wait_Host_Key | Phase_Closed | Phase_Error then
          return;
       end if;
 
@@ -797,6 +998,9 @@ package body SSH_Session is
                               end if;
                            end;
                         end;
+
+                     when Phase_Wait_Host_Key =>
+                        return;
 
                      when Phase_Wait_NEWKEYS =>
                         if not S.Host_Key_Trusted or else Msg_Type /= MSG_NEWKEYS
