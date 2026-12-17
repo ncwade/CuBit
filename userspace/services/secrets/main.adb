@@ -370,15 +370,39 @@ procedure Main is
       Secrets_Vault.Request_Builder_Permit (Effective, State.Tier, State.Locked, Permit);
    end Check_Builder_Permit;
 
-   function Holder_For (P : Process_ID) return Unsigned_64 is
+   function Holder_For (P : Process_ID; Request : Message) return Unsigned_64 is
    begin
       for Role in Unsigned_64 range 1 .. 127 loop
          if Registered_Driver (Role) /= No_Process and then Registered_Driver (Role) = P then
             return Role;
          end if;
       end loop;
-      return To_Word (P);
+      --  Use the kernel-badged durable holder tag assigned by procmgr
+      --  (Builder_Authority_Tag or Client_Holder_Tag_Base .. Client_Holder_Tag_Max).
+      --  Never fall back to ephemeral PIDs, which collide with driver roles
+      --  1..127 and break across restarts/reboots/hot-swap.
+      if Request.authorityTag = S_P.Builder_Authority_Tag
+        or else (Request.authorityTag >= S_P.Client_Holder_Tag_Base
+                 and then Request.authorityTag <= S_P.Client_Holder_Tag_Max)
+      then
+         return Request.authorityTag;
+      end if;
+      return 0;
    end Holder_For;
+
+   function Caller_Matches_Holder
+     (Holder : Unsigned_64; P : Process_ID; Request : Message) return Boolean
+   is
+   begin
+      if Holder = 0 then
+         return False;
+      elsif Holder <= 127 then
+         return Registered_Driver (Holder) /= No_Process
+           and then Registered_Driver (Holder) = P;
+      else
+         return Request.authorityTag = Holder;
+      end if;
+   end Caller_Matches_Holder;
 
    ---------------------------------------------------------------------------
    --  FIPS AES-256-GCM vault serialization & filesystem persistence
@@ -2240,11 +2264,25 @@ procedure Main is
                      Scrub_And_Refuse (S_P.Not_Granted); return;
                   end if;
                   declare
-                     V_First : constant Positive := Natural (Name_Length) + 1;
-                     V_Len   : constant Natural := Page'Last - V_First + 1;
+                     V_First       : constant Positive := Natural (Name_Length) + 1;
+                     V_Len         : constant Natural := Page'Last - V_First + 1;
+                     Caller_Holder : constant Unsigned_64 := Holder_For (From, Request);
+                     Existing      : constant Natural := Find_In (Table, Name);
                   begin
                      if not S_P.Valid_Value (Page (V_First .. Page'Last)) then
                         Scrub_And_Refuse (S_P.Bad_Value); return;
+                     end if;
+                     if Existing /= 0 and then Table (Existing).Holder /= 0 then
+                        --  Existing holder-bound secret: only the bound holder
+                        --  (or a System-tier administrator provisioning a
+                        --  manifest-granted driver role <= 127) may overwrite.
+                        if not Caller_Matches_Holder (Table (Existing).Holder, From, Request)
+                          and then not (Caller.Is_System and then Table (Existing).Holder <= 127)
+                        then
+                           Scrub_And_Refuse (S_P.Not_Granted); return;
+                        end if;
+                     elsif Caller_Holder = 0 then
+                        Scrub_And_Refuse (S_P.Not_Granted); return;
                      end if;
                      Index := Entry_For_In (Table, Name);
                      if Index = 0 then
@@ -2256,7 +2294,7 @@ procedure Main is
                      Table (Index).Stored := True;
                      Table (Index).Use_Revoked := False;
                      if Table (Index).Holder = 0 then
-                        Table (Index).Holder := Holder_For (From);
+                        Table (Index).Holder := Caller_Holder;
                      end if;
                   end;
                   Zeroize_String (Page);
@@ -2273,10 +2311,15 @@ procedure Main is
                   end if;
                   Index := Find_In (Table, Name);
                   if Index /= 0 then
+                     if Table (Index).Holder /= 0
+                       and then not Caller_Matches_Holder (Table (Index).Holder, From, Request)
+                       and then not (Caller.Is_System and then Table (Index).Holder <= 127)
+                     then
+                        Refuse (S_P.Not_Granted); return;
+                     end if;
                      if Request.tag.label = S_P.Forget_Operation then
                         Wipe (Table (Index));
                      else
-                        Table (Index).Holder := Unsigned_64'(0);
                         Table (Index).Use_Revoked := True;
                      end if;
                      if not Persist_Vault (Table, State) then
@@ -2296,10 +2339,8 @@ procedure Main is
                   declare
                      Use_Permit : Secrets_Vault.Secret_Use_Permit;
                      Holder_OK  : constant Boolean :=
-                       Index /= 0 and then Table (Index).Holder /= 0
-                       and then (if Table (Index).Holder <= 127
-                                 then Registered_Driver (Table (Index).Holder) = From
-                                 else Table (Index).Holder = To_Word (From));
+                       Index /= 0
+                       and then Caller_Matches_Holder (Table (Index).Holder, From, Request);
                   begin
                      Secrets_Vault.Request_Use_Permit
                        (Caller                => Caller,

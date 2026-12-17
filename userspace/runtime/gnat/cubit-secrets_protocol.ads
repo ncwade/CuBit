@@ -58,10 +58,16 @@ package CuBit.Secrets_Protocol with Pure, SPARK_Mode is
    Get_Builder_Certs_Operation : constant Unsigned_32 := 16#0D29#;
    Sign_Program_Operation      : constant Unsigned_32 := 16#0D2A#;
    --  Kernel-badged authority tag for the builder administration endpoint.
-   --  procmgr badges only the trusted local signing callers (desktop.svc and
-   --  ccl-build) with this tag; an ordinary secrets endpoint cannot invoke
+   --  procmgr badges only trusted System-domain signing callers (desktop.svc
+   --  and ccl-build) with this tag; an ordinary secrets endpoint cannot invoke
    --  Init/Get/Sign/Enroll builder operations.
    Builder_Authority_Tag       : constant Unsigned_64 := 16#5343_4252#;
+   --  Durable kernel-badged client holder tag range (31-bit FNV-1a of the
+   --  caller's identity with bit 31 set: 16#8000_0000# .. 16#FFFF_FFFF#).
+   --  Disjoint from driver roles (1 .. 127) and Builder_Authority_Tag, and
+   --  fits losslessly in 32-bit Secrets_Handoff_ABI.Grant_Record.Holder_Role.
+   Client_Holder_Tag_Base      : constant Unsigned_64 := 16#8000_0000#;
+   Client_Holder_Tag_Max       : constant Unsigned_64 := 16#FFFF_FFFF#;
 
    --  CTX-002.2 3-tier Safe Deposit Box inspection & multi-keyslot management:
    Vault_Info_Operation    : constant Unsigned_32 := 16#0D2B#;

@@ -4981,9 +4981,20 @@ procedure main is
          isDisplayCapture : constant Boolean := Role = CuBit.Display_Capture.Service_Role;
          Builder_Secrets : constant Boolean :=
            Role = CuBit.Secrets_Protocol.Service_Role
+           and then Target_Domain = DI.System_Domain
            and then pkgIdLen > 0
            and then (pkgId (1 .. pkgIdLen) = "com.cubit.desktop"
                      or else pkgId (1 .. pkgIdLen) = "com.cubit.ccl-build");
+
+         function Secrets_Client_Holder_Tag (Identity : String) return Unsigned_64 is
+            H : Unsigned_32 := 16#811C_9DC5#;
+         begin
+            for C of Identity loop
+               H := (H xor Unsigned_32 (Character'Pos (C))) * 16#0100_0193#;
+            end loop;
+            return CuBit.Secrets_Protocol.Client_Holder_Tag_Base
+              or Unsigned_64 (H and 16#7FFF_FFFF#);
+         end Secrets_Client_Holder_Tag;
          --  The role whose service answers this one.
          Provider_Role : constant Unsigned_64 := Provider_Role_Of (Role);
          Kept : constant H.Rights := Manifest_Rights (Unsigned_64 (R.Rights));
@@ -5149,6 +5160,18 @@ procedure main is
             Next_Process_Issuance :=
               (if Next_Process_Issuance = Unsigned_32'Last then 0 else Next_Process_Issuance + 1);
          end if;
+         --  Assign secrets authority / durable client-holder badge BEFORE the
+         --  not-running Late Introduction branch so deferred introductions
+         --  also receive the exact kernel badge.
+         if Role = CuBit.Secrets_Protocol.Service_Role and then Issued_Tag = 0 then
+            if Builder_Secrets then
+               Issued_Tag := CuBit.Secrets_Protocol.Builder_Authority_Tag;
+            elsif pkgIdLen > 0 then
+               Issued_Tag := Secrets_Client_Holder_Tag (pkgId (1 .. pkgIdLen));
+            elsif name'Length > 0 then
+               Issued_Tag := Secrets_Client_Holder_Tag (name);
+            end if;
+         end if;
 
          if (isLogObserver or isLogPublisher or isLogControl
              or isMetricObserver or isMetricPublisher or isProcessObserver)
@@ -5214,9 +5237,6 @@ procedure main is
                   return;
                end if;
             end;
-         end if;
-         if Builder_Secrets and then Issued_Tag = 0 then
-            Issued_Tag := CuBit.Secrets_Protocol.Builder_Authority_Tag;
          end if;
          Install ((if Issued_Tag /= 0 then Badged (Service, Kept, Issued_Tag)
                    else Copy (Service, Kept)), Handle, Outcome);
