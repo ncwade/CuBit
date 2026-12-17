@@ -526,6 +526,17 @@ procedure main is
    pendingClassLaunch : CCL.Configurations.Value_Text;
    pendingFacts : CuBit.Child_Specs.Fact_Array := [others => (others => <>)];
    pendingFactCount : CuBit.Child_Specs.Fact_Count := 0;
+   --  When launching a replacement for an immutable plan service (Name /= Image),
+   --  the image service's manifest fingerprint to re-verify against the exact
+   --  imageBuf read inside Spawn_Attempt (closes service-replacement TOCTOU).
+   --  Kept in BSS rather than Spawn_Attempt's stack (Maximum_Fingerprint_Bytes
+   --  is 64 KiB).
+   pendingManifestCheck : Boolean := False;
+   pendingManifestLen   : Manifest_Fingerprints.Fingerprint_Length := 0;
+   pendingManifestBytes : Manifest_Fingerprints.Bytes
+     (1 .. Manifest_Fingerprints.Maximum_Fingerprint_Bytes) := [others => 0];
+   actualManifestBytes  : Manifest_Fingerprints.Bytes
+     (1 .. Manifest_Fingerprints.Maximum_Fingerprint_Bytes) := [others => 0];
    classLaunchRefusal : Class_Launch_Checks.Outcome := Class_Launch_Checks.Merged;
    classLaunchMessage : String (1 .. Class_Launch_Checks.Maximum_Message) := [others => ' '];
    classLaunchMessageLength : Natural range 0 .. Class_Launch_Checks.Maximum_Message := 0;
@@ -4520,6 +4531,7 @@ procedure main is
       approveNetwork : Network_Approval := No_Network;
       approveRender : Boolean := False;
       systemStartup : Boolean := False;
+      requireServiceAuthority : Boolean := False;
       startupRole : CCL.Configurations.Startup_Role := CCL.Configurations.Application;
       approveFirmwareSnapshot : Boolean := False;
       approveACPIHardware : Boolean := False;
@@ -6375,13 +6387,36 @@ procedure main is
       --  they are parsed and spawned: no second filesystem read can replace
       --  the verified image (U-01).
       verifyProgramInBuffer
-        (elfSize, Is_Service => systemStartup, Verdict => Sig_Verdict,
+        (elfSize, Is_Service => systemStartup or else requireServiceAuthority,
+         Verdict => Sig_Verdict,
          Sig_Failure => Sig_Fail, Detail_Text => Sig_Detail, Detail_Len => Sig_Len);
       if Sig_Verdict /= CuBit.Service_Replacement.Signed_Valid then
          Warnings.Warn ("procmgr: launch of " & name & " refused by SIGN-001: " &
                         Sig_Detail (1 .. Sig_Len));
          Failure := Sig_Fail;
          return No_Process;
+      end if;
+
+      if pendingManifestCheck then
+         declare
+            use type Manifest_Fingerprints.Reading;
+            Actual_Len : Manifest_Fingerprints.Fingerprint_Length := 0;
+            MF_Res     : Manifest_Fingerprints.Reading := Manifest_Fingerprints.Not_ELF64;
+            Elf        : constant Manifest_Fingerprints.Bytes (1 .. Natural (elfSize))
+              with Import, Address => imageBuf;
+         begin
+            Manifest_Fingerprints.Fingerprint (Elf, actualManifestBytes, Actual_Len, MF_Res);
+            if MF_Res /= Manifest_Fingerprints.Read
+              or else not Manifest_Fingerprints.Same
+                (pendingManifestBytes (1 .. pendingManifestLen),
+                 actualManifestBytes (1 .. Actual_Len))
+            then
+               Warnings.Warn ("procmgr: replacement " & name &
+                              " refused: manifest changed between verification and spawn");
+               Failure := LA.Manifest_Refused;
+               return No_Process;
+            end if;
+         end;
       end if;
 
       debugPrint ("procmgr: read ");
@@ -7676,6 +7711,7 @@ procedure main is
       approveNetwork : Network_Approval := No_Network;
       approveRender : Boolean := False;
       systemStartup : Boolean := False;
+      requireServiceAuthority : Boolean := False;
       startupRole : CCL.Configurations.Startup_Role := CCL.Configurations.Application;
       approveFirmwareSnapshot : Boolean := False;
       approveACPIHardware : Boolean := False;
@@ -7705,7 +7741,8 @@ procedure main is
       end if;
       Result := Spawn_Attempt
         (False, No_Process, Retry, Identity, Failure, name, requester,
-         approveNetwork, approveRender, systemStartup, startupRole, approveFirmwareSnapshot,
+         approveNetwork, approveRender, systemStartup, requireServiceAuthority,
+         startupRole, approveFirmwareSnapshot,
          approveACPIHardware, approvePCIConfig, approveFirmwareData,
          approveDisplayCapture, approvePlatformPower, approveTrace, approveTestConsole,
          approveVMCreate, readyDeadlineMs, mayWait, Waits);
@@ -7716,7 +7753,8 @@ procedure main is
          debugPrint ("procmgr: render retry software with fresh child" & LF);
          Result := Spawn_Attempt
            (True, Identity, Retry, Retry_Identity, Failure, name, requester,
-            approveNetwork, approveRender, systemStartup, startupRole,
+            approveNetwork, approveRender, systemStartup, requireServiceAuthority,
+            startupRole,
             approveFirmwareSnapshot, approveACPIHardware, approvePCIConfig,
             approveFirmwareData, approveDisplayCapture, approvePlatformPower, approveTrace,
             approveTestConsole, approveVMCreate,
@@ -9610,6 +9648,10 @@ procedure main is
 
    function Text_Of (Item : Program_Text) return String is (Item.Data (1 .. Item.Length));
 
+   procedure fingerprintOf
+     (Name : String; Into : in out Manifest_Fingerprints.Bytes;
+      Length : out Manifest_Fingerprints.Fingerprint_Length; Readable : out Boolean);
+
    --  Start plan entry Number; Waits: it waits, parked, instead. Program:
    --  the program to start for it (empty: the entry's current one, its
    --  switched program or else its image's).
@@ -9633,6 +9675,22 @@ procedure main is
       debugPrint ("procmgr: init launch ");
       printDec (Unsigned_32 (Number));
       debugPrint ("/" & Unsigned_32'Image (Unsigned_32 (Startup_Plan.Plan.Launch_Count)) & ": " & Name & LF);
+      pendingManifestCheck := False;
+      pendingManifestLen := 0;
+      if Name /= Image then
+         declare
+            Image_Readable : Boolean := False;
+         begin
+            fingerprintOf (Image, pendingManifestBytes, pendingManifestLen, Image_Readable);
+            if not Image_Readable then
+               Warnings.Warn ("procmgr: init replacement " & Name &
+                              " refused: immutable image manifest unreadable");
+               Waits := null;
+               return;
+            end if;
+            pendingManifestCheck := True;
+         end;
+      end if;
       pendingParameters := Item.Arguments;
       PID := spawnByName
         (Name, systemStartup => True, startupRole => Item.Role,
@@ -9653,6 +9711,8 @@ procedure main is
          mayWait => mayWait, Waits => Waits,
          Failure => Failure);
       pendingParameters := (others => <>);
+      pendingManifestCheck := False;
+      pendingManifestLen := 0;
       if Waits /= null then
          debugPrint ("procmgr: init launch waits: " & Name & LF);
       elsif PID = No_Process then
@@ -12892,6 +12952,7 @@ procedure main is
            (Name, sender,
             approveRender => not From_Device_Manager and then launchIndex (sender) /= 0
                              and then Launches.Values (launchIndex (sender)).Render_Approved,
+            requireServiceAuthority => From_Device_Manager,
             readyDeadlineMs => Unplanned_Ready_Deadline,
             mayWait => False, Waits => Waits, Failure => Failure);
          pendingTargetDomain := DI.No_Domain;
