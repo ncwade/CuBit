@@ -1340,6 +1340,7 @@ package body Process.Owned_Memory is
                   declare
                      Copy : Entry_Record := Entries(PID, Region_Index).Value.all;
                   begin
+                     Copy.Region_ID := New_Region_ID;
                      Copy.Base := Upper_Base;
                      Copy.Bytes := Cut.Upper * Page;
                      Records.Insert (Tables(PID), Upper_Base, Copy, Moved);
@@ -1455,6 +1456,7 @@ package body Process.Owned_Memory is
       Bytes : Unsigned_64;
       OK    : out Boolean)
    is
+      Max_ID : Unsigned_64 := 0;
    begin
       OK := False;
       if Src = System.Null_Address or else Bytes /= Hot_Swap_State_Bytes then
@@ -1462,6 +1464,14 @@ package body Process.Owned_Memory is
       end if;
       Spinlocks.Initialize (Registry_Lock);
       Util.memCopy (Tables'Address, Src, Tables_Bytes);
+      for PID in ProcessID loop
+         for Index of Records.Iterate (Tables(PID)'Access) loop
+            if Entries(PID, Index).Region_ID > Max_ID then
+               Max_ID := Entries(PID, Index).Region_ID;
+            end if;
+         end loop;
+      end loop;
+      Next_Region_ID := Max_ID;
       OK := True;
    end Adopt_Hot_Swap_State;
 end Process.Owned_Memory;
